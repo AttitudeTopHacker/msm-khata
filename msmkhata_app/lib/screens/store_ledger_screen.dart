@@ -79,11 +79,18 @@ class _StoreLedgerScreenState extends State<StoreLedgerScreen> {
     }
   }
 
-  void _showAddEntrySheet(String entryType) {
-    final isUdhaar = entryType == 'UDHAAR';
-    final amountCtrl = TextEditingController();
-    final itemCtrl = TextEditingController();
-    DateTime entryDate = DateTime.now(); // Date by default set to today
+  void _showEntryFormSheet({required String entryType, GroceryEntry? existingEntry}) {
+    final isEditing = existingEntry != null;
+    String selectedType = existingEntry?.type ?? entryType;
+    final amountCtrl = TextEditingController(
+      text: existingEntry != null
+          ? (existingEntry.amount % 1 == 0
+              ? existingEntry.amount.toStringAsFixed(0)
+              : existingEntry.amount.toString())
+          : '',
+    );
+    final itemCtrl = TextEditingController(text: existingEntry?.itemsDescription ?? '');
+    DateTime entryDate = existingEntry?.entryDate ?? DateTime.now();
     bool isSaving = false;
 
     showModalBottomSheet(
@@ -92,7 +99,13 @@ class _StoreLedgerScreenState extends State<StoreLedgerScreen> {
       backgroundColor: Colors.transparent,
       builder: (ctx) => StatefulBuilder(
         builder: (context, setSheetState) {
+          final isUdhaar = selectedType == 'UDHAAR';
+          final accentColor = isUdhaar ? const Color(0xFFF59E0B) : const Color(0xFF10B981);
           final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+          final now = DateTime.now();
+          final isToday = entryDate.year == now.year &&
+              entryDate.month == now.month &&
+              entryDate.day == now.day;
 
           return PopScope(
             canPop: !isSaving,
@@ -108,256 +121,325 @@ class _StoreLedgerScreenState extends State<StoreLedgerScreen> {
                       border: Border(top: BorderSide(color: Color(0xFF334155), width: 1.2)),
                     ),
                     child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 40,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF475569),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 18),
-                  Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: isUdhaar ? const Color(0xFFF59E0B).withOpacity(0.2) : const Color(0xFF10B981).withOpacity(0.2),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Icon(
-                          isUdhaar ? Icons.shopping_basket_rounded : Icons.payments_rounded,
-                          color: isUdhaar ? const Color(0xFFF59E0B) : const Color(0xFF10B981),
-                          size: 22,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              isUdhaar ? 'Record Credit Purchase' : 'Record Payment Made',
-                              style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Center(
+                            child: Container(
+                              width: 40,
+                              height: 4,
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF475569),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
                             ),
-                            Text(
-                              'Store: ${_store.storeName}',
-                              style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 18),
-
-                  // Amount / Price Input
-                  const Text('Price / Amount (₹) *', style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 13, fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 6),
-                  TextField(
-                    controller: amountCtrl,
-                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                    style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold),
-                    decoration: InputDecoration(
-                      prefixIcon: const Icon(Icons.currency_rupee_rounded, color: Color(0xFF818CF8)),
-                      hintText: '0.00',
-                      hintStyle: const TextStyle(color: Color(0xFF64748B)),
-                      filled: true,
-                      fillColor: const Color(0xFF0F172A),
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-
-                  // Items Description Input
-                  Text(
-                    isUdhaar ? 'Items Purchased / Description *' : 'Payment Remarks / Description *',
-                    style: const TextStyle(color: Color(0xFFCBD5E1), fontSize: 13, fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(height: 6),
-                  TextField(
-                    controller: itemCtrl,
-                    style: const TextStyle(color: Colors.white, fontSize: 14),
-                    decoration: InputDecoration(
-                      prefixIcon: Icon(
-                        isUdhaar ? Icons.fastfood_rounded : Icons.comment_rounded,
-                        color: const Color(0xFF818CF8),
-                        size: 20,
-                      ),
-                      hintText: isUdhaar ? 'e.g. Groceries, dairy, provisions' : 'e.g. Cash payment, Bank transfer',
-                      hintStyle: const TextStyle(color: Color(0xFF64748B), fontSize: 13),
-                      filled: true,
-                      fillColor: const Color(0xFF0F172A),
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-
-                  // Date (Default Today)
-                  const Text('Date (Set by default to Today) *', style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 13, fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 6),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF0F172A),
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Row(
-                          children: [
-                            const Icon(Icons.event_available_rounded, color: Color(0xFF10B981), size: 18),
-                            const SizedBox(width: 10),
-                            Text(
-                              DateFormat('EEE, dd MMM yyyy').format(entryDate),
-                              style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w500),
-                            ),
-                          ],
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF1E293B),
-                            borderRadius: BorderRadius.circular(8),
-                            border: Border.all(color: const Color(0xFF334155)),
                           ),
-                          child: const Text('Today', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11)),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-
-                  // Notice: One-Time Upload (No edit / update)
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF0F172A),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: const Color(0xFF334155), width: 0.8),
-                    ),
-                    child: const Row(
-                      children: [
-                        Icon(Icons.lock_clock_rounded, color: Color(0xFFEAB308), size: 16),
-                        SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            'One-time record: This entry is immutable and cannot be updated or modified after submission.',
-                            style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 12),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-
-                  // Submit Button
-                  SizedBox(
-                    width: double.infinity,
-                    height: 50,
-                    child: ElevatedButton(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: isUdhaar ? const Color(0xFFF59E0B) : const Color(0xFF10B981),
-                        foregroundColor: isUdhaar ? Colors.black : Colors.white,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                      ),
-                      onPressed: isSaving
-                          ? null
-                          : () async {
-                              final amt = double.tryParse(amountCtrl.text.trim());
-                              final desc = itemCtrl.text.trim();
-                              if (amt == null || amt <= 0) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(content: Text('Please enter a valid price/amount.'), backgroundColor: Color(0xFFEF4444)),
-                                );
-                                return;
-                              }
-                              if (desc.isEmpty) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(content: Text('Please describe the items or payment note.'), backgroundColor: Color(0xFFEF4444)),
-                                );
-                                return;
-                              }
-
-                              setSheetState(() => isSaving = true);
-                              try {
-                                await GroceryService.addEntry(
-                                  storeId: _store.id,
-                                  type: entryType,
-                                  amount: amt,
-                                  itemsDescription: desc,
-                                  entryDate: entryDate,
-                                );
-                                if (context.mounted) {
-                                  Navigator.pop(ctx);
-                                  _loadEntries();
-                                  ScaffoldMessenger.of(this.context).showSnackBar(
-                                    SnackBar(
-                                      content: Text('Recorded: $desc (₹${amt.toStringAsFixed(0)})'),
-                                      backgroundColor: const Color(0xFF10B981),
-                                      behavior: SnackBarBehavior.floating,
+                          const SizedBox(height: 18),
+                          Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.all(8),
+                                decoration: BoxDecoration(
+                                  color: accentColor.withValues(alpha: 0.2),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Icon(
+                                  isEditing
+                                      ? Icons.edit_note_rounded
+                                      : (isUdhaar ? Icons.shopping_basket_rounded : Icons.payments_rounded),
+                                  color: accentColor,
+                                  size: 22,
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      isEditing
+                                          ? 'Edit Store Entry'
+                                          : (isUdhaar ? 'Record Credit Purchase' : 'Record Payment Made'),
+                                      style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
                                     ),
-                                  );
-                                }
-                              } catch (e) {
-                                setSheetState(() => isSaving = false);
-                                if (context.mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(content: Text('Failed to save entry: $e'), backgroundColor: const Color(0xFFEF4444)),
-                                  );
-                                }
+                                    Text(
+                                      'Store: ${_store.storeName}',
+                                      style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 18),
+
+                          if (isEditing) ...[
+                            const Text('Entry Type *', style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 13, fontWeight: FontWeight.w600)),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: ChoiceChip(
+                                    label: const Center(child: Text('Credit Purchase')),
+                                    selected: selectedType == 'UDHAAR',
+                                    selectedColor: const Color(0xFFF59E0B),
+                                    backgroundColor: const Color(0xFF0F172A),
+                                    labelStyle: TextStyle(
+                                      color: selectedType == 'UDHAAR' ? Colors.black : const Color(0xFF94A3B8),
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 12.5,
+                                    ),
+                                    side: BorderSide(
+                                      color: selectedType == 'UDHAAR' ? const Color(0xFFF59E0B) : const Color(0xFF334155),
+                                    ),
+                                    onSelected: (_) => setSheetState(() => selectedType = 'UDHAAR'),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: ChoiceChip(
+                                    label: const Center(child: Text('Payment Made')),
+                                    selected: selectedType == 'CHUKAYA',
+                                    selectedColor: const Color(0xFF10B981),
+                                    backgroundColor: const Color(0xFF0F172A),
+                                    labelStyle: TextStyle(
+                                      color: selectedType == 'CHUKAYA' ? Colors.white : const Color(0xFF94A3B8),
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 12.5,
+                                    ),
+                                    side: BorderSide(
+                                      color: selectedType == 'CHUKAYA' ? const Color(0xFF10B981) : const Color(0xFF334155),
+                                    ),
+                                    onSelected: (_) => setSheetState(() => selectedType = 'CHUKAYA'),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 14),
+                          ],
+
+                          // Amount / Price Input
+                          const Text('Price / Amount (₹) *', style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 13, fontWeight: FontWeight.w600)),
+                          const SizedBox(height: 6),
+                          TextField(
+                            controller: amountCtrl,
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold),
+                            decoration: InputDecoration(
+                              prefixIcon: const Icon(Icons.currency_rupee_rounded, color: Color(0xFF818CF8)),
+                              hintText: '0.00',
+                              hintStyle: const TextStyle(color: Color(0xFF64748B)),
+                              filled: true,
+                              fillColor: const Color(0xFF0F172A),
+                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+
+                          // Items Description Input
+                          Text(
+                            isUdhaar ? 'Items Purchased / Description *' : 'Payment Remarks / Description *',
+                            style: const TextStyle(color: Color(0xFFCBD5E1), fontSize: 13, fontWeight: FontWeight.w600),
+                          ),
+                          const SizedBox(height: 6),
+                          TextField(
+                            controller: itemCtrl,
+                            style: const TextStyle(color: Colors.white, fontSize: 14),
+                            decoration: InputDecoration(
+                              prefixIcon: Icon(
+                                isUdhaar ? Icons.fastfood_rounded : Icons.comment_rounded,
+                                color: const Color(0xFF818CF8),
+                                size: 20,
+                              ),
+                              hintText: isUdhaar ? 'e.g. Groceries, dairy, provisions' : 'e.g. Cash payment, Bank transfer',
+                              hintStyle: const TextStyle(color: Color(0xFF64748B), fontSize: 13),
+                              filled: true,
+                              fillColor: const Color(0xFF0F172A),
+                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+
+                          // Selectable Entry Date
+                          const Text('Date *', style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 13, fontWeight: FontWeight.w600)),
+                          const SizedBox(height: 6),
+                          InkWell(
+                            borderRadius: BorderRadius.circular(14),
+                            onTap: () async {
+                              final picked = await showDatePicker(
+                                context: context,
+                                initialDate: entryDate,
+                                firstDate: DateTime(2020),
+                                lastDate: DateTime(2035),
+                                builder: (ctx, child) => Theme(
+                                  data: ThemeData.dark().copyWith(
+                                    colorScheme: const ColorScheme.dark(
+                                      primary: Color(0xFF4F46E5),
+                                      onPrimary: Colors.white,
+                                      surface: Color(0xFF1E293B),
+                                      onSurface: Colors.white,
+                                    ),
+                                  ),
+                                  child: child!,
+                                ),
+                              );
+                              if (picked != null) {
+                                setSheetState(() => entryDate = picked);
                               }
                             },
-                      child: isSaving
-                          ? const CircularProgressIndicator(color: Colors.white)
-                          : Text(
-                              isUdhaar ? 'Save Credit Entry' : 'Save Payment Entry',
-                              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF0F172A),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(color: const Color(0xFF334155).withValues(alpha: 0.6)),
+                              ),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Row(
+                                    children: [
+                                      const Icon(Icons.event_available_rounded, color: Color(0xFF10B981), size: 18),
+                                      const SizedBox(width: 10),
+                                      Text(
+                                        DateFormat('EEE, dd MMM yyyy').format(entryDate),
+                                        style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w500),
+                                      ),
+                                    ],
+                                  ),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF1E293B),
+                                      borderRadius: BorderRadius.circular(8),
+                                      border: Border.all(color: const Color(0xFF334155)),
+                                    ),
+                                    child: Text(
+                                      isToday ? 'Today • Change' : 'Change Date',
+                                      style: const TextStyle(color: Color(0xFF818CF8), fontSize: 11, fontWeight: FontWeight.w600),
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
+                          ),
+                          const SizedBox(height: 20),
+
+                          // Submit Button
+                          SizedBox(
+                            width: double.infinity,
+                            height: 50,
+                            child: ElevatedButton(
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: accentColor,
+                                foregroundColor: isUdhaar ? Colors.black : Colors.white,
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                              ),
+                              onPressed: isSaving
+                                  ? null
+                                  : () async {
+                                      final amt = double.tryParse(amountCtrl.text.trim());
+                                      final desc = itemCtrl.text.trim();
+                                      if (amt == null || amt <= 0) {
+                                        ScaffoldMessenger.of(context).showSnackBar(
+                                          const SnackBar(content: Text('Please enter a valid price/amount.'), backgroundColor: Color(0xFFEF4444)),
+                                        );
+                                        return;
+                                      }
+                                      if (desc.isEmpty) {
+                                        ScaffoldMessenger.of(context).showSnackBar(
+                                          const SnackBar(content: Text('Please describe the items or payment note.'), backgroundColor: Color(0xFFEF4444)),
+                                        );
+                                        return;
+                                      }
+
+                                      setSheetState(() => isSaving = true);
+                                      try {
+                                        if (isEditing) {
+                                          await GroceryService.updateEntry(
+                                            existingEntry: existingEntry,
+                                            type: selectedType,
+                                            amount: amt,
+                                            itemsDescription: desc,
+                                            entryDate: entryDate,
+                                          );
+                                        } else {
+                                          await GroceryService.addEntry(
+                                            storeId: _store.id,
+                                            type: selectedType,
+                                            amount: amt,
+                                            itemsDescription: desc,
+                                            entryDate: entryDate,
+                                          );
+                                        }
+                                        if (ctx.mounted) {
+                                          Navigator.pop(ctx);
+                                        }
+                                        if (mounted) {
+                                          _loadEntries();
+                                          ScaffoldMessenger.of(this.context).showSnackBar(
+                                            SnackBar(
+                                              content: Text('${isEditing ? 'Updated' : 'Recorded'}: $desc (₹${amt.toStringAsFixed(0)})'),
+                                              backgroundColor: const Color(0xFF10B981),
+                                              behavior: SnackBarBehavior.floating,
+                                            ),
+                                          );
+                                        }
+                                      } catch (e) {
+                                        setSheetState(() => isSaving = false);
+                                        if (context.mounted) {
+                                          ScaffoldMessenger.of(context).showSnackBar(
+                                            SnackBar(content: Text('Failed to ${isEditing ? 'update' : 'save'} entry: $e'), backgroundColor: const Color(0xFFEF4444)),
+                                          );
+                                        }
+                                      }
+                                    },
+                              child: isSaving
+                                  ? const CircularProgressIndicator(color: Colors.white)
+                                  : Text(
+                                      isEditing
+                                          ? 'Update Entry'
+                                          : (isUdhaar ? 'Save Credit Entry' : 'Save Payment Entry'),
+                                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                                    ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
-                ],
-              ),
-            ),
-          ),
-        ),
-        if (isSaving)
-          Positioned.fill(
-            child: Container(
-              decoration: BoxDecoration(
-                color: const Color(0xFF0F172A).withValues(alpha: 0.72),
-                borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
-              ),
-              child: const Center(
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(strokeWidth: 2.2, color: Color(0xFF818CF8)),
-                    ),
-                    SizedBox(width: 14),
-                    Text(
-                      'Recording Entry...',
-                      style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
-                    ),
-                  ],
                 ),
-              ),
+                if (isSaving)
+                  Positioned.fill(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF0F172A).withValues(alpha: 0.72),
+                        borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+                      ),
+                      child: Center(
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(strokeWidth: 2.2, color: Color(0xFF818CF8)),
+                            ),
+                            const SizedBox(width: 14),
+                            Text(
+                              isEditing ? 'Updating Entry...' : 'Recording Entry...',
+                              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
             ),
-          ),
-      ],
-    ),
-  );
-},
+          );
+        },
       ),
     );
   }
@@ -515,7 +597,7 @@ class _StoreLedgerScreenState extends State<StoreLedgerScreen> {
                             padding: const EdgeInsets.symmetric(vertical: 13),
                             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                           ),
-                          onPressed: () => _showAddEntrySheet('UDHAAR'),
+                          onPressed: () => _showEntryFormSheet(entryType: 'UDHAAR'),
                           icon: const Icon(Icons.shopping_bag_rounded, size: 18),
                           label: const Text('+ Credit Purchase', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
                         ),
@@ -529,7 +611,7 @@ class _StoreLedgerScreenState extends State<StoreLedgerScreen> {
                             padding: const EdgeInsets.symmetric(vertical: 13),
                             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                           ),
-                          onPressed: () => _showAddEntrySheet('CHUKAYA'),
+                          onPressed: () => _showEntryFormSheet(entryType: 'CHUKAYA'),
                           icon: const Icon(Icons.payments_rounded, size: 18),
                           label: const Text('+ Record Payment', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
                         ),
@@ -589,7 +671,7 @@ class _StoreLedgerScreenState extends State<StoreLedgerScreen> {
                         style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
                       ),
                       Text(
-                        '${_entries.length} records (Immutable)',
+                        '${_entries.length} ${_entries.length == 1 ? 'record' : 'records'}',
                         style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
                       ),
                     ],
@@ -735,75 +817,103 @@ class _StoreLedgerScreenState extends State<StoreLedgerScreen> {
     final color = isUdhaar ? const Color(0xFFF59E0B) : const Color(0xFF10B981);
 
     return Container(
-      padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: const Color(0xFF1E293B),
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: const Color(0xFF334155), width: 0.9),
       ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            padding: const EdgeInsets.all(9),
-            decoration: BoxDecoration(
-              color: color.withOpacity(0.15),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Icon(
-              isUdhaar ? Icons.shopping_cart_outlined : Icons.check_circle_outline_rounded,
-              color: color,
-              size: 20,
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: () => _showEntryFormSheet(entryType: entry.type, existingEntry: entry),
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                Container(
+                  padding: const EdgeInsets.all(9),
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(
+                    isUdhaar ? Icons.shopping_cart_outlined : Icons.check_circle_outline_rounded,
+                    color: color,
+                    size: 20,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            isUdhaar ? 'Credit Purchase' : 'Payment Made',
+                            style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.bold),
+                          ),
+                          Text(
+                            currency.format(entry.amount),
+                            style: TextStyle(color: color, fontSize: 16, fontWeight: FontWeight.bold),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        entry.itemsDescription,
+                        style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        DateFormat('dd MMM yyyy').format(entry.entryDate),
+                        style: const TextStyle(color: Color(0xFF64748B), fontSize: 11.5),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
                 Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(
-                      isUdhaar ? 'Credit Purchase' : 'Payment Made',
-                      style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.bold),
+                    IconButton(
+                      tooltip: 'Edit Entry',
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      icon: Container(
+                        padding: const EdgeInsets.all(6),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF4F46E5).withValues(alpha: 0.15),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: const Icon(Icons.edit_outlined, color: Color(0xFF818CF8), size: 16),
+                      ),
+                      onPressed: () => _showEntryFormSheet(entryType: entry.type, existingEntry: entry),
                     ),
-                    Text(
-                      currency.format(entry.amount),
-                      style: TextStyle(color: color, fontSize: 16, fontWeight: FontWeight.bold),
+                    const SizedBox(width: 8),
+                    IconButton(
+                      tooltip: 'Delete Entry',
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      icon: Container(
+                        padding: const EdgeInsets.all(6),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFEF4444).withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: const Icon(Icons.delete_outline_rounded, color: Color(0xFFEF4444), size: 16),
+                      ),
+                      onPressed: () => _confirmAndDeleteEntry(entry),
                     ),
                   ],
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  entry.itemsDescription,
-                  style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w600),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  DateFormat('dd MMM yyyy').format(entry.entryDate),
-                  style: const TextStyle(color: Color(0xFF64748B), fontSize: 11.5),
                 ),
               ],
             ),
           ),
-          const SizedBox(width: 8),
-          // Delete button (No edit option is rendered - strict immutability)
-          IconButton(
-            tooltip: 'Delete Entry',
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(),
-            icon: Container(
-              padding: const EdgeInsets.all(6),
-              decoration: BoxDecoration(
-                color: const Color(0xFFEF4444).withOpacity(0.12),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: const Icon(Icons.delete_outline_rounded, color: Color(0xFFEF4444), size: 16),
-            ),
-            onPressed: () => _confirmAndDeleteEntry(entry),
-          ),
-        ],
+        ),
       ),
     );
   }

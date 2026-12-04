@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 
 /// Predefined or User-Defined Category for Daily Routine Work
 class RoutineCategory {
@@ -21,6 +22,8 @@ class RoutineCategory {
   /// Compile-time constant icon lookup for tree-shaking safety
   static const Map<String, IconData> iconMap = {
     'agriculture': Icons.agriculture_rounded,
+    'engine': Icons.precision_manufacturing_rounded,
+    'water': Icons.water_drop_rounded,
     'trip': Icons.directions_car_rounded,
     'car': Icons.directions_car_rounded,
     'market': Icons.shopping_bag_rounded,
@@ -213,6 +216,41 @@ class RoutineEntry {
       isCompleted: isCompleted ?? this.isCompleted,
       createdAt: createdAt,
     );
+  }
+
+  /// First 3 words of the title for uniform single-line Engine & Bharai card headings
+  String get engineHeadline {
+    final words = title.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+    if (words.isEmpty) return 'Engine Bharai';
+    if (words.length > 3) return words.take(3).join(' ');
+    return words.join(' ');
+  }
+
+  /// Single-line small subtitle for Engine & Bharai cards (full text start-to-end when >3 words,
+  /// or notes/date fallback so all cards maintain uniform height)
+  String get engineSubtitle {
+    final trimmed = title.trim();
+    final words = trimmed.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+    if (words.length > 3) return trimmed;
+    if (notes != null && notes!.trim().isNotEmpty) return notes!.trim();
+    return DateFormat('dd MMM yyyy').format(date);
+  }
+
+  static String formatDurationMinutes(int totalMinutes) {
+    final hrs = totalMinutes ~/ 60;
+    final mins = totalMinutes % 60;
+    if (hrs == 0) return '$mins mins';
+    if (mins == 0) return '$hrs hr${hrs == 1 ? '' : 's'}';
+    return '$hrs hr${hrs == 1 ? '' : 's'} $mins min${mins == 1 ? '' : 's'}';
+  }
+
+  static String formatHoursBadge(double hours) {
+    final totalMins = (hours * 60).round();
+    final hrs = totalMins ~/ 60;
+    final mins = totalMins % 60;
+    if (hrs == 0) return '$mins mins';
+    if (mins == 0) return '$hrs hr${hrs == 1 ? '' : 's'}';
+    return '${hrs}h ${mins}m (${hours.toStringAsFixed(2)} hrs)';
   }
 }
 

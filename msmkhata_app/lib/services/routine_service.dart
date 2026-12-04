@@ -25,13 +25,20 @@ class RoutineService {
   static const String _kPendingRoutineCategories = 'msm_cache_pending_routine_categories';
   static const String _kPendingRoutineCategoryDeletes = 'msm_cache_pending_routine_category_deletes';
 
-  /// 5 Default Inbuilt Categories
+  /// Default Inbuilt Categories
   static final List<RoutineCategory> defaultCategories = [
     const RoutineCategory(
       id: 'agriculture',
       name: 'Agriculture & Kheti',
       iconKey: 'agriculture',
       colorHex: '#10B981',
+      isCustom: false,
+    ),
+    const RoutineCategory(
+      id: 'engine_bharai',
+      name: 'Engine & Bharai',
+      iconKey: 'engine',
+      colorHex: '#06B6D4',
       isCustom: false,
     ),
     const RoutineCategory(

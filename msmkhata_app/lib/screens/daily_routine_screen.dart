@@ -1,4 +1,3 @@
-import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:printing/printing.dart';
@@ -7,6 +6,7 @@ import '../services/routine_pdf_service.dart';
 import '../services/routine_service.dart';
 import '../services/theme_service.dart';
 import '../widgets/unified_progress_modal.dart';
+import 'engine_bharai_view_screen.dart';
 
 class DailyRoutineScreen extends StatefulWidget {
   const DailyRoutineScreen({super.key});
@@ -35,6 +35,8 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
 
   final List<Map<String, dynamic>> _paletteIcons = const [
     {'key': 'agriculture', 'icon': Icons.agriculture_rounded},
+    {'key': 'engine', 'icon': Icons.precision_manufacturing_rounded},
+    {'key': 'water', 'icon': Icons.water_drop_rounded},
     {'key': 'car', 'icon': Icons.directions_car_rounded},
     {'key': 'shopping', 'icon': Icons.shopping_bag_rounded},
     {'key': 'work', 'icon': Icons.work_rounded},
@@ -177,12 +179,28 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
                 ],
               ),
               floatingActionButton: FloatingActionButton.extended(
-                backgroundColor: accent.primary,
-                foregroundColor: Colors.white,
+                backgroundColor: _selectedCategoryFilter == 'engine_bharai'
+                    ? const Color(0xFF06B6D4)
+                    : accent.primary,
+                foregroundColor: _selectedCategoryFilter == 'engine_bharai'
+                    ? const Color(0xFF0F172A)
+                    : Colors.white,
                 elevation: 6,
-                icon: const Icon(Icons.add_task_rounded, size: 20),
-                label: const Text('Log Work Entry', style: TextStyle(fontWeight: FontWeight.bold)),
-                onPressed: () => _showAddEditEntrySheet(context, accent),
+                icon: Icon(
+                  _selectedCategoryFilter == 'engine_bharai'
+                      ? Icons.precision_manufacturing_rounded
+                      : Icons.add_task_rounded,
+                  size: 20,
+                ),
+                label: Text(
+                  _selectedCategoryFilter == 'engine_bharai'
+                      ? 'Add Bharai Time'
+                      : 'Log Work Entry',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+                onPressed: () => _selectedCategoryFilter == 'engine_bharai'
+                    ? _showEngineBharaiSheet(context, accent)
+                    : _showAddEditEntrySheet(context, accent),
               ),
               body: Column(
                 children: [
@@ -194,8 +212,11 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
 
                   const SizedBox(height: 8),
 
-                  // 3. Summary Stats Banner
-                  _buildSummaryStats(filteredEntries, accent),
+                  // 3. Summary Card (Engine & Bharai Feature Card when Engine tab selected, else Summary Stats)
+                  if (_selectedCategoryFilter == 'engine_bharai')
+                    _buildEngineBharaiFeatureCard(filteredEntries)
+                  else
+                    _buildSummaryStats(filteredEntries, accent),
 
                   // 4. Entries List
                   Expanded(
@@ -464,8 +485,96 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
     );
   }
 
+  /// Clean Feature Card exclusively shown when Engine & Bharai category is active
+  Widget _buildEngineBharaiFeatureCard(List<RoutineEntry> entries) {
+    const cyan = Color(0xFF06B6D4);
+    final totalMins = entries.fold<int>(
+      0,
+      (sum, e) => sum + ((e.hoursSpent ?? 0.0) * 60).round(),
+    );
+    final totalLabel = totalMins == 0 ? '0 mins' : RoutineEntry.formatDurationMinutes(totalMins);
+
+    return Container(
+      margin: const EdgeInsets.fromLTRB(14, 4, 14, 12),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: [
+            const Color(0xFF0F172A),
+            cyan.withValues(alpha: 0.16),
+          ],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: cyan.withValues(alpha: 0.5), width: 1.2),
+        boxShadow: [
+          BoxShadow(
+            color: cyan.withValues(alpha: 0.08),
+            blurRadius: 16,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(11),
+            decoration: BoxDecoration(
+              color: cyan.withValues(alpha: 0.18),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: cyan.withValues(alpha: 0.4)),
+            ),
+            child: const Icon(Icons.precision_manufacturing_rounded, color: cyan, size: 26),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Saare Bharai Ka Total Time',
+                  style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11.5, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  totalLabel,
+                  style: const TextStyle(color: Color(0xFF67E8F9), fontSize: 21, fontWeight: FontWeight.bold, letterSpacing: -0.3),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '${entries.length} ${entries.length == 1 ? 'bharai record' : 'bharai records'}',
+                  style: const TextStyle(color: Color(0xFFCBD5E1), fontSize: 11),
+                ),
+              ],
+            ),
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: cyan,
+              foregroundColor: const Color(0xFF0F172A),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const EngineBharaiViewScreen()),
+              );
+            },
+            icon: const Icon(Icons.visibility_rounded, size: 17),
+            label: const Text('View', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// Empty State UI
   Widget _buildEmptyState(AppAccentTheme accent) {
+    final isEngine = _selectedCategoryFilter == 'engine_bharai';
+    const cyan = Color(0xFF06B6D4);
+
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
@@ -476,34 +585,45 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
               width: 80,
               height: 80,
               decoration: BoxDecoration(
-                color: accent.primary.withValues(alpha: 0.15),
+                color: (isEngine ? cyan : accent.primary).withValues(alpha: 0.15),
                 shape: BoxShape.circle,
-                border: Border.all(color: accent.light.withValues(alpha: 0.3)),
+                border: Border.all(color: (isEngine ? cyan : accent.light).withValues(alpha: 0.3)),
               ),
-              child: Icon(Icons.event_note_rounded, size: 40, color: accent.light),
+              child: Icon(
+                isEngine ? Icons.precision_manufacturing_rounded : Icons.event_note_rounded,
+                size: 40,
+                color: isEngine ? cyan : accent.light,
+              ),
             ),
             const SizedBox(height: 16),
-            const Text(
-              'No Routine Entries Found',
-              style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold),
+            Text(
+              isEngine ? 'No Engine & Bharai Records' : 'No Routine Entries Found',
+              style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 6),
-            const Text(
-              'No routine entries found for this filter.\nTap below to log a new activity.',
+            Text(
+              isEngine
+                  ? 'Start time aur end time daal kar\napna bharai record save karein.'
+                  : 'No routine entries found for this filter.\nTap below to log a new activity.',
               textAlign: TextAlign.center,
-              style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+              style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
             ),
             const SizedBox(height: 18),
             ElevatedButton.icon(
               style: ElevatedButton.styleFrom(
-                backgroundColor: accent.primary,
-                foregroundColor: Colors.white,
+                backgroundColor: isEngine ? cyan : accent.primary,
+                foregroundColor: isEngine ? const Color(0xFF0F172A) : Colors.white,
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                 padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
               ),
-              onPressed: () => _showAddEditEntrySheet(context, accent),
-              icon: const Icon(Icons.add_task_rounded, size: 18),
-              label: const Text('Add New Work Entry', style: TextStyle(fontWeight: FontWeight.bold)),
+              onPressed: () => isEngine
+                  ? _showEngineBharaiSheet(context, accent)
+                  : _showAddEditEntrySheet(context, accent),
+              icon: Icon(isEngine ? Icons.add_rounded : Icons.add_task_rounded, size: 18),
+              label: Text(
+                isEngine ? 'Add Bharai Time' : 'Add New Work Entry',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
             ),
           ],
         ),
@@ -585,7 +705,9 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
         color: Colors.transparent,
         child: InkWell(
           borderRadius: BorderRadius.circular(16),
-          onTap: () => _showAddEditEntrySheet(context, accent, entryToEdit: entry),
+          onTap: () => entry.categoryId == 'engine_bharai'
+              ? _showEngineBharaiSheet(context, accent, entryToEdit: entry)
+              : _showAddEditEntrySheet(context, accent, entryToEdit: entry),
           child: Padding(
             padding: const EdgeInsets.all(12),
             child: Row(
@@ -614,7 +736,9 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
                         children: [
                           Expanded(
                             child: Text(
-                              entry.title,
+                              entry.categoryId == 'engine_bharai' ? entry.engineHeadline : entry.title,
+                              maxLines: entry.categoryId == 'engine_bharai' ? 1 : null,
+                              overflow: entry.categoryId == 'engine_bharai' ? TextOverflow.ellipsis : null,
                               style: TextStyle(
                                 color: Colors.white,
                                 fontSize: 14,
@@ -623,6 +747,7 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
                               ),
                             ),
                           ),
+                          const SizedBox(width: 8),
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                             decoration: BoxDecoration(
@@ -638,7 +763,15 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
                         ],
                       ),
 
-                      if (entry.notes != null && entry.notes!.isNotEmpty) ...[
+                      if (entry.categoryId == 'engine_bharai') ...[
+                        const SizedBox(height: 3),
+                        Text(
+                          entry.engineSubtitle,
+                          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ] else if (entry.notes != null && entry.notes!.isNotEmpty) ...[
                         const SizedBox(height: 4),
                         Text(
                           entry.notes!,
@@ -658,7 +791,7 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
                           if (entry.time != null && entry.time!.isNotEmpty)
                             _buildMetaBadge(Icons.access_time_rounded, entry.time!, const Color(0xFF94A3B8)),
                           if (entry.hoursSpent != null && entry.hoursSpent! > 0)
-                            _buildMetaBadge(Icons.timer_outlined, '${entry.hoursSpent} hrs', const Color(0xFF38BDF8)),
+                            _buildMetaBadge(Icons.timer_outlined, RoutineEntry.formatHoursBadge(entry.hoursSpent!), const Color(0xFF38BDF8)),
                           if (entry.expense != null && entry.expense! > 0)
                             _buildMetaBadge(Icons.currency_rupee_rounded, '₹${entry.expense!.toStringAsFixed(0)} expense', const Color(0xFFF59E0B)),
                         ],
@@ -674,7 +807,11 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                   onSelected: (val) async {
                     if (val == 'edit') {
-                      _showAddEditEntrySheet(context, accent, entryToEdit: entry);
+                      if (entry.categoryId == 'engine_bharai') {
+                        _showEngineBharaiSheet(context, accent, entryToEdit: entry);
+                      } else {
+                        _showAddEditEntrySheet(context, accent, entryToEdit: entry);
+                      }
                     } else if (val == 'toggle') {
                       await RoutineService.updateEntry(entry.copyWith(isCompleted: !entry.isCompleted));
                     } else if (val == 'delete') {
@@ -760,7 +897,352 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
     );
   }
 
-  /// Add / Edit Work Entry Bottom Sheet
+  /// Simple & Clean Manual Engine & Bharai Form (Date, Start Time, End Time, Total Time, Optional Label)
+  void _showEngineBharaiSheet(
+    BuildContext context,
+    AppAccentTheme accent, {
+    RoutineEntry? entryToEdit,
+  }) {
+    const cyan = Color(0xFF06B6D4);
+    final isEditing = entryToEdit != null;
+    final parsedRange = _parseTimeRange(entryToEdit?.time);
+    final nowTime = TimeOfDay.now();
+
+    DateTime selectedDate = entryToEdit?.date ?? (_selectedDateFilter ?? DateTime.now());
+    TimeOfDay startTime = parsedRange?.start ??
+        TimeOfDay(hour: (nowTime.hour - 1).clamp(0, 23), minute: nowTime.minute);
+    TimeOfDay endTime = parsedRange?.end ?? nowTime;
+
+    final titleController = TextEditingController(
+      text: entryToEdit != null && entryToEdit.title != 'Engine Bharai'
+          ? entryToEdit.title
+          : '',
+    );
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (sheetContext, setModalState) {
+            final durationMins = _calculateDurationMinutes(startTime, endTime);
+            final isOvernight = (endTime.hour * 60 + endTime.minute) <
+                (startTime.hour * 60 + startTime.minute);
+
+            return Container(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.of(sheetContext).viewInsets.bottom + 20,
+                left: 18,
+                right: 18,
+                top: 14,
+              ),
+              decoration: BoxDecoration(
+                color: const Color(0xFF0F172A),
+                borderRadius: const BorderRadius.vertical(top: Radius.circular(26)),
+                border: Border.all(color: cyan.withValues(alpha: 0.45), width: 1.5),
+              ),
+              child: SingleChildScrollView(
+                physics: const BouncingScrollPhysics(),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Center(
+                      child: Container(
+                        width: 40,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF475569),
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+
+                    // Clean Header
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: cyan.withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: const Icon(Icons.precision_manufacturing_rounded, color: cyan, size: 20),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            isEditing ? 'Edit Bharai Time' : 'Record Engine & Bharai',
+                            style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close_rounded, color: Color(0xFF94A3B8)),
+                          onPressed: () => Navigator.pop(sheetContext),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+
+                    // Date Picker
+                    const Text('Date', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11.5)),
+                    const SizedBox(height: 6),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: () async {
+                        final picked = await showDatePicker(
+                          context: context,
+                          initialDate: selectedDate,
+                          firstDate: DateTime(2020),
+                          lastDate: DateTime.now().add(const Duration(days: 365)),
+                          builder: (context, child) {
+                            return Theme(
+                              data: Theme.of(context).copyWith(
+                                colorScheme: ColorScheme.dark(
+                                  primary: cyan,
+                                  surface: const Color(0xFF1E293B),
+                                ),
+                              ),
+                              child: child!,
+                            );
+                          },
+                        );
+                        if (picked != null) {
+                          setModalState(() => selectedDate = picked);
+                        }
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF1E293B),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Row(
+                              children: [
+                                const Icon(Icons.calendar_month_rounded, color: cyan, size: 17),
+                                const SizedBox(width: 10),
+                                Text(
+                                  DateFormat('EEE, dd MMM yyyy').format(selectedDate),
+                                  style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
+                                ),
+                              ],
+                            ),
+                            const Text('Change', style: TextStyle(color: Color(0xFF67E8F9), fontSize: 11, fontWeight: FontWeight.w600)),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+
+                    // Start Time & End Time Pickers
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text('Start Time (Kab Start Hua) *', style: TextStyle(color: Color(0xFF10B981), fontSize: 11.5, fontWeight: FontWeight.w600)),
+                              const SizedBox(height: 6),
+                              InkWell(
+                                borderRadius: BorderRadius.circular(12),
+                                onTap: () async {
+                                  final picked = await showTimePicker(
+                                    context: context,
+                                    initialTime: startTime,
+                                    helpText: 'Start Time',
+                                  );
+                                  if (picked != null) {
+                                    setModalState(() => startTime = picked);
+                                  }
+                                },
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 13),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFF1E293B),
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(color: const Color(0xFF10B981).withValues(alpha: 0.45)),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      const Icon(Icons.play_circle_outline_rounded, color: Color(0xFF10B981), size: 18),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        _formatTime12h(startTime),
+                                        style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.bold),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text('End Time (Kab Band Hua) *', style: TextStyle(color: Color(0xFFFCA5A5), fontSize: 11.5, fontWeight: FontWeight.w600)),
+                              const SizedBox(height: 6),
+                              InkWell(
+                                borderRadius: BorderRadius.circular(12),
+                                onTap: () async {
+                                  final picked = await showTimePicker(
+                                    context: context,
+                                    initialTime: endTime,
+                                    helpText: 'End Time',
+                                  );
+                                  if (picked != null) {
+                                    setModalState(() => endTime = picked);
+                                  }
+                                },
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 13),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFF1E293B),
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(color: const Color(0xFFEF4444).withValues(alpha: 0.45)),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      const Icon(Icons.stop_circle_outlined, color: Color(0xFFEF4444), size: 18),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        _formatTime12h(endTime),
+                                        style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.bold),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+
+                    // Auto-Calculated Total Time Card
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+                      decoration: BoxDecoration(
+                        color: cyan.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: cyan.withValues(alpha: 0.5)),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Row(
+                            children: [
+                              const Icon(Icons.av_timer_rounded, color: cyan, size: 20),
+                              const SizedBox(width: 9),
+                              Text(
+                                isOvernight ? 'Total Time (Overnight)' : 'Total Time',
+                                style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 13, fontWeight: FontWeight.w600),
+                              ),
+                            ],
+                          ),
+                          Text(
+                            durationMins == 0 ? '0 mins' : _formatDurationLabel(durationMins),
+                            style: const TextStyle(color: Color(0xFF67E8F9), fontSize: 16, fontWeight: FontWeight.bold),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+
+                    // Optional Title / Khet Name
+                    const Text('Bharai / Khet Name (Optional)', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11.5)),
+                    const SizedBox(height: 6),
+                    TextField(
+                      controller: titleController,
+                      style: const TextStyle(color: Colors.white, fontSize: 13.5),
+                      decoration: InputDecoration(
+                        hintText: 'e.g. Jhade me bharai (Khali chhodne par "Engine Bharai")',
+                        hintStyle: const TextStyle(color: Color(0xFF64748B), fontSize: 12),
+                        filled: true,
+                        fillColor: const Color(0xFF1E293B),
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+
+                    // Save Button
+                    SizedBox(
+                      width: double.infinity,
+                      height: 48,
+                      child: ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: cyan,
+                          foregroundColor: const Color(0xFF0F172A),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                          elevation: 4,
+                        ),
+                        onPressed: () async {
+                          if (durationMins <= 0) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('Start time aur End time alag-alag chuniye.'),
+                                backgroundColor: Color(0xFFEF4444),
+                              ),
+                            );
+                            return;
+                          }
+
+                          final rawTitle = titleController.text.trim();
+                          final title = rawTitle.isNotEmpty ? rawTitle : 'Engine Bharai';
+                          final double hours = double.parse((durationMins / 60.0).toStringAsFixed(2));
+                          final formattedRange = '${_formatTime12h(startTime)} - ${_formatTime12h(endTime)}';
+
+                          if (isEditing) {
+                            await RoutineService.updateEntry(
+                              entryToEdit.copyWith(
+                                title: title,
+                                categoryId: 'engine_bharai',
+                                categoryName: 'Engine & Bharai',
+                                date: selectedDate,
+                                time: formattedRange,
+                                hoursSpent: hours,
+                              ),
+                            );
+                          } else {
+                            await RoutineService.addEntry(
+                              title: title,
+                              categoryId: 'engine_bharai',
+                              categoryName: 'Engine & Bharai',
+                              date: selectedDate,
+                              time: formattedRange,
+                              hoursSpent: hours,
+                            );
+                          }
+
+                          if (sheetContext.mounted) {
+                            Navigator.pop(sheetContext);
+                          }
+                        },
+                        child: Text(
+                          isEditing ? 'Update Bharai Time' : 'Save Bharai Time',
+                          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  /// Add / Edit Regular Work Entry Bottom Sheet
   void _showAddEditEntrySheet(BuildContext context, AppAccentTheme accent, {RoutineEntry? entryToEdit}) {
     final isEditing = entryToEdit != null;
     final titleController = TextEditingController(text: entryToEdit?.title ?? '');
@@ -895,6 +1377,11 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
                                 ),
                               ),
                               onSelected: (_) {
+                                if (cat.id == 'engine_bharai' && !isEditing) {
+                                  Navigator.pop(sheetContext);
+                                  _showEngineBharaiSheet(context, accent);
+                                  return;
+                                }
                                 setModalState(() {
                                   selectedCatId = cat.id;
                                 });
@@ -996,7 +1483,7 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
                                       Icon(Icons.access_time_rounded, color: accent.light, size: 16),
                                       const SizedBox(width: 8),
                                       Text(
-                                        selectedTime != null ? selectedTime!.format(context) : 'Set Time',
+                                        selectedTime != null ? _formatTime12h(selectedTime!) : 'Set Time',
                                         style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
                                       ),
                                     ],
@@ -1104,7 +1591,7 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
 
                           final hours = double.tryParse(hoursController.text.trim());
                           final expense = double.tryParse(expenseController.text.trim());
-                          final formattedTime = selectedTime != null ? selectedTime!.format(context) : null;
+                          final formattedTime = selectedTime != null ? _formatTime12h(selectedTime!) : null;
 
                           if (isEditing) {
                             await RoutineService.updateEntry(
@@ -1132,7 +1619,9 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
                             );
                           }
 
-                          Navigator.pop(sheetContext);
+                          if (sheetContext.mounted) {
+                            Navigator.pop(sheetContext);
+                          }
                         },
                         child: Text(
                           isEditing ? 'Update Work Entry' : 'Save Work Entry',
@@ -1150,14 +1639,50 @@ class _DailyRoutineScreenState extends State<DailyRoutineScreen> {
     );
   }
 
-  TimeOfDay? _parseTimeOfDay(String timeStr) {
-    try {
-      final format = DateFormat.jm(); // e.g. "5:08 PM"
-      final dt = format.parse(timeStr);
-      return TimeOfDay(hour: dt.hour, minute: dt.minute);
-    } catch (_) {
-      return null;
+  String _formatTime12h(TimeOfDay t) {
+    return DateFormat('hh:mm a').format(DateTime(2026, 1, 1, t.hour, t.minute));
+  }
+
+  int _calculateDurationMinutes(TimeOfDay start, TimeOfDay end) {
+    final startMin = start.hour * 60 + start.minute;
+    var endMin = end.hour * 60 + end.minute;
+    if (endMin < startMin) {
+      endMin += 24 * 60;
     }
+    return endMin - startMin;
+  }
+
+  String _formatDurationLabel(int totalMinutes) {
+    final hrs = totalMinutes ~/ 60;
+    final mins = totalMinutes % 60;
+    if (hrs == 0) return '$mins mins';
+    if (mins == 0) return '$hrs hr${hrs == 1 ? '' : 's'}';
+    return '$hrs hr${hrs == 1 ? '' : 's'} $mins min${mins == 1 ? '' : 's'}';
+  }
+
+  ({TimeOfDay start, TimeOfDay end})? _parseTimeRange(String? timeStr) {
+    if (timeStr == null || timeStr.trim().isEmpty) return null;
+    final sep = timeStr.contains(' - ')
+        ? ' - '
+        : (timeStr.contains(' → ') ? ' → ' : null);
+    if (sep == null) return null;
+    final parts = timeStr.split(sep);
+    if (parts.length != 2) return null;
+    final start = _parseTimeOfDay(parts[0].trim());
+    final end = _parseTimeOfDay(parts[1].trim());
+    if (start == null || end == null) return null;
+    return (start: start, end: end);
+  }
+
+  TimeOfDay? _parseTimeOfDay(String timeStr) {
+    final clean = timeStr.trim();
+    for (final fmt in [DateFormat('hh:mm a'), DateFormat.jm(), DateFormat('HH:mm')]) {
+      try {
+        final dt = fmt.parseStrict(clean);
+        return TimeOfDay(hour: dt.hour, minute: dt.minute);
+      } catch (_) {}
+    }
+    return null;
   }
 
   /// Add Custom Category Dialog

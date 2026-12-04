@@ -80,6 +80,24 @@ class GroceryEntry {
   bool get isUdhaar => type == 'UDHAAR';
   bool get isChukaya => type == 'CHUKAYA';
 
+  GroceryEntry copyWith({
+    String? type,
+    double? amount,
+    String? itemsDescription,
+    DateTime? entryDate,
+  }) {
+    return GroceryEntry(
+      id: id,
+      storeId: storeId,
+      userId: userId,
+      type: type ?? this.type,
+      amount: amount ?? this.amount,
+      itemsDescription: itemsDescription ?? this.itemsDescription,
+      entryDate: entryDate ?? this.entryDate,
+      createdAt: createdAt,
+    );
+  }
+
   factory GroceryEntry.fromJson(Map<String, dynamic> json) {
     DateTime parsedEntryDate = DateTime.now();
     if (json['entry_date'] != null) {

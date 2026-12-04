@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
+import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/grocery_item.dart';
@@ -31,6 +32,7 @@ class GroceryService {
   static const String _kCachedStores = 'msm_cache_grocery_stores';
   static const String _kCachedEntriesPrefix = 'msm_cache_grocery_entries_';
   static const String _kPendingEntries = 'msm_cache_grocery_pending_entries';
+  static const String _kPendingEntryUpdates = 'msm_cache_grocery_pending_entry_updates';
   static const String _kPendingStores = 'msm_cache_grocery_pending_stores';
   static const String _kPendingDeletes = 'msm_cache_grocery_pending_deletes';
 
@@ -142,10 +144,27 @@ class GroceryService {
         freshEntriesByStore.putIfAbsent(entry.storeId, () => []).add(entry);
       }
 
+      // Overlay any un-synced local entry updates
+      final prefs = await SharedPreferences.getInstance();
+      final Map<String, GroceryEntry> pendingUpdatesById = {};
+      for (final uStr in prefs.getStringList(_kPendingEntryUpdates) ?? []) {
+        try {
+          final updated = GroceryEntry.fromJson(jsonDecode(uStr));
+          pendingUpdatesById[updated.id] = updated;
+        } catch (_) {}
+      }
+
       final List<GroceryStore> stores = [];
       for (final s in storeRows) {
         final store = GroceryStore.fromJson(s);
         final storeEntries = freshEntriesByStore[store.id] ?? [];
+
+        for (int i = 0; i < storeEntries.length; i++) {
+          final pendingUpdate = pendingUpdatesById[storeEntries[i].id];
+          if (pendingUpdate != null) {
+            storeEntries[i] = pendingUpdate;
+          }
+        }
         
         // Preserve any local entry that is still pending
         final localEntries = cachedEntriesByStore[store.id];
@@ -242,6 +261,7 @@ class GroceryService {
 
     // If online, fetch from cloud
     try {
+      await syncPending();
       final res = await _client
           .from('grocery_entries')
           .select('*')
@@ -250,18 +270,34 @@ class GroceryService {
 
       final list = (res as List).map((e) => GroceryEntry.fromJson(e)).toList();
 
-      // Preserve local entries that are still pending upload
+      // Overlay any local pending updates and preserve entries not yet pushed
+      final prefs = await SharedPreferences.getInstance();
+      final pendingUpdateIds = <String>{};
+      for (final uStr in prefs.getStringList(_kPendingEntryUpdates) ?? []) {
+        try {
+          final updated = GroceryEntry.fromJson(jsonDecode(uStr));
+          if (updated.storeId == storeId) {
+            pendingUpdateIds.add(updated.id);
+            final idx = list.indexWhere((r) => r.id == updated.id);
+            if (idx != -1) {
+              list[idx] = updated;
+            }
+          }
+        } catch (_) {}
+      }
+
       if (existing != null) {
         for (final local in existing) {
-          if (!list.any((remote) => remote.id == local.id)) {
+          if (!list.any((remote) => remote.id == local.id) && !pendingUpdateIds.contains(local.id)) {
             list.add(local);
           }
         }
-        list.sort((a, b) => b.entryDate.compareTo(a.entryDate));
       }
+      list.sort((a, b) => b.entryDate.compareTo(a.entryDate));
 
       cachedEntriesByStore[storeId] = list;
       _saveEntriesCache(storeId);
+      await _recalculateStoreTotals(storeId);
       return list;
     } catch (e) {
       debugPrint('Network error in fetchEntries, using cached entries: $e');
@@ -307,7 +343,26 @@ class GroceryService {
     return newStore;
   }
 
-  /// Record an Immutable Entry (One-time upload: Works 100% Offline with Auto-Sync)
+  /// Recalculate a store's totals directly from its cached entries
+  static Future<void> _recalculateStoreTotals(String storeId) async {
+    final list = cachedEntriesByStore[storeId] ?? [];
+    final storeIndex = cachedStores.indexWhere((s) => s.id == storeId);
+    if (storeIndex != -1) {
+      double udhaar = 0.0;
+      double chukaya = 0.0;
+      for (final e in list) {
+        if (e.isUdhaar) udhaar += e.amount;
+        if (e.isChukaya) chukaya += e.amount;
+      }
+      final s = cachedStores[storeIndex];
+      s.totalUdhaar = udhaar;
+      s.totalChukaya = chukaya;
+      s.entriesCount = list.length;
+      await _saveStoresCache();
+    }
+  }
+
+  /// Record a Store Entry (Works 100% Offline with Auto-Sync)
   static Future<GroceryEntry> addEntry({
     required String storeId,
     required String type, // 'UDHAAR' or 'CHUKAYA'
@@ -337,18 +392,7 @@ class GroceryService {
     await _saveEntriesCache(storeId);
 
     // 2. Instantly update store summary in local memory
-    final storeIndex = cachedStores.indexWhere((s) => s.id == storeId);
-    if (storeIndex != -1) {
-      final s = cachedStores[storeIndex];
-      if (type == 'UDHAAR') {
-        s.totalUdhaar += amount;
-      } else if (type == 'CHUKAYA') {
-        s.totalChukaya += amount;
-      }
-      s.entriesCount++;
-      await _saveStoresCache();
-    }
-
+    await _recalculateStoreTotals(storeId);
     dataVersion.value++;
 
     // 3. Push to cloud or queue offline
@@ -366,25 +410,81 @@ class GroceryService {
     return newEntry;
   }
 
+  /// Update an existing Store Entry (Works 100% Offline with Auto-Sync)
+  static Future<GroceryEntry> updateEntry({
+    required GroceryEntry existingEntry,
+    required String type, // 'UDHAAR' or 'CHUKAYA'
+    required double amount,
+    required String itemsDescription,
+    required DateTime entryDate,
+  }) async {
+    final updatedEntry = existingEntry.copyWith(
+      type: type,
+      amount: amount,
+      itemsDescription: itemsDescription.trim(),
+      entryDate: entryDate,
+    );
+
+    // 1. Instantly update local entries cache (0ms)
+    final list = cachedEntriesByStore.putIfAbsent(updatedEntry.storeId, () => []);
+    final idx = list.indexWhere((e) => e.id == updatedEntry.id);
+    if (idx != -1) {
+      list[idx] = updatedEntry;
+    } else {
+      list.insert(0, updatedEntry);
+    }
+    list.sort((a, b) => b.entryDate.compareTo(a.entryDate));
+    await _saveEntriesCache(updatedEntry.storeId);
+
+    // 2. Recalculate store summary totals from updated list
+    await _recalculateStoreTotals(updatedEntry.storeId);
+    dataVersion.value++;
+
+    // 3. Push update to cloud or queue offline
+    if (ConnectivityService().isOnline.value) {
+      try {
+        await _client.from('grocery_entries').update({
+          'type': updatedEntry.type,
+          'amount': updatedEntry.amount,
+          'items_description': updatedEntry.itemsDescription,
+          'entry_date': DateFormat('yyyy-MM-dd').format(updatedEntry.entryDate),
+        }).eq('id', updatedEntry.id);
+      } catch (e) {
+        debugPrint('Cloud update entry failed, queuing offline: $e');
+        await _queuePendingEntryUpdate(updatedEntry);
+      }
+    } else {
+      await _queuePendingEntryUpdate(updatedEntry);
+    }
+
+    return updatedEntry;
+  }
+
   /// Delete an individual entry (Allowed with confirmation, Works Offline)
   static Future<void> deleteEntry(String entryId, String storeId) async {
     // 1. Instantly remove from local entries cache
     final list = cachedEntriesByStore[storeId];
     if (list != null) {
-      final removed = list.firstWhere((e) => e.id == entryId, orElse: () => list.first);
       list.removeWhere((e) => e.id == entryId);
       await _saveEntriesCache(storeId);
-
-      // Re-calculate store totals
-      final storeIndex = cachedStores.indexWhere((s) => s.id == storeId);
-      if (storeIndex != -1) {
-        final s = cachedStores[storeIndex];
-        if (removed.isUdhaar) s.totalUdhaar = (s.totalUdhaar - removed.amount).clamp(0.0, double.infinity);
-        if (removed.isChukaya) s.totalChukaya = (s.totalChukaya - removed.amount).clamp(0.0, double.infinity);
-        s.entriesCount = list.length;
-        await _saveStoresCache();
-      }
+      await _recalculateStoreTotals(storeId);
     }
+
+    // Remove any queued offline updates for this entry
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final updates = prefs.getStringList(_kPendingEntryUpdates) ?? [];
+      if (updates.isNotEmpty) {
+        final filtered = updates.where((u) {
+          try {
+            return (jsonDecode(u)['id']?.toString() ?? '') != entryId;
+          } catch (_) {
+            return true;
+          }
+        }).toList();
+        await prefs.setStringList(_kPendingEntryUpdates, filtered);
+      }
+    } catch (_) {}
 
     dataVersion.value++;
 
@@ -442,6 +542,22 @@ class GroceryService {
     } catch (_) {}
   }
 
+  static Future<void> _queuePendingEntryUpdate(GroceryEntry entry) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final list = prefs.getStringList(_kPendingEntryUpdates) ?? [];
+      list.removeWhere((item) {
+        try {
+          return (jsonDecode(item)['id']?.toString() ?? '') == entry.id;
+        } catch (_) {
+          return false;
+        }
+      });
+      list.add(jsonEncode(entry.toJson()));
+      await prefs.setStringList(_kPendingEntryUpdates, list);
+    } catch (_) {}
+  }
+
   static Future<void> _queuePendingDelete(String table, String id) async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -495,7 +611,28 @@ class GroceryService {
         await prefs.setStringList(_kPendingEntries, remaining);
       }
 
-      // 3. Flush pending deletes
+      // 3. Flush pending entry updates
+      final pendingEntryUpdates = prefs.getStringList(_kPendingEntryUpdates) ?? [];
+      if (pendingEntryUpdates.isNotEmpty) {
+        final List<String> remaining = [];
+        for (final uStr in pendingEntryUpdates) {
+          try {
+            final Map<String, dynamic> map = jsonDecode(uStr);
+            final id = map['id'] as String;
+            await _client.from('grocery_entries').update({
+              'type': map['type'],
+              'amount': map['amount'],
+              'items_description': map['items_description'],
+              'entry_date': map['entry_date'],
+            }).eq('id', id);
+          } catch (e) {
+            remaining.add(uStr);
+          }
+        }
+        await prefs.setStringList(_kPendingEntryUpdates, remaining);
+      }
+
+      // 4. Flush pending deletes
       final pendingDeletes = prefs.getStringList(_kPendingDeletes) ?? [];
       if (pendingDeletes.isNotEmpty) {
         final List<String> remaining = [];
@@ -535,6 +672,7 @@ class GroceryService {
       await prefs.remove(_kCachedStores);
       await prefs.remove(_kPendingStores);
       await prefs.remove(_kPendingEntries);
+      await prefs.remove(_kPendingEntryUpdates);
       await prefs.remove(_kPendingDeletes);
 
       final keys = prefs.getKeys().where((k) => k.startsWith(_kCachedEntriesPrefix)).toList();

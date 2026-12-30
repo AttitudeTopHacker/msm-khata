@@ -7,6 +7,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/grocery_item.dart';
 import 'auth_service.dart';
 import 'connectivity_service.dart';
+import 'sync_service.dart';
 
 class GroceryOverviewStats {
   final int totalStores;
@@ -42,6 +43,8 @@ class GroceryService {
   static final ValueNotifier<bool> isSyncing = ValueNotifier<bool>(false);
 
   static bool _initialized = false;
+  static bool _connectivityListenerAdded = false;
+  static Future<void>? _syncPendingFuture;
 
   /// Helper: Generate RFC 4122 v4 UUID locally without third-party packages
   static String generateUuidV4() {
@@ -77,13 +80,17 @@ class GroceryService {
 
       dataVersion.value++;
 
-      // Listen for reconnect to flush offline queue
-      ConnectivityService().isOnline.addListener(() async {
-        if (ConnectivityService().isOnline.value) {
-          await syncPending();
-          await fetchStores();
-        }
-      });
+      // Listen for reconnect to flush offline queue (register once)
+      if (!_connectivityListenerAdded) {
+        _connectivityListenerAdded = true;
+        ConnectivityService().isOnline.addListener(() async {
+          if (ConnectivityService().isOnline.value) {
+            await AuthService.ensureSessionRefreshed();
+            await syncPending();
+            await fetchStores();
+          }
+        });
+      }
 
       // Background cloud fetch if online
       if (ConnectivityService().isOnline.value) {
@@ -144,7 +151,7 @@ class GroceryService {
         freshEntriesByStore.putIfAbsent(entry.storeId, () => []).add(entry);
       }
 
-      // Overlay any un-synced local entry updates
+      // Overlay un-synced local pending stores, entries, updates, and deletes ONLY
       final prefs = await SharedPreferences.getInstance();
       final Map<String, GroceryEntry> pendingUpdatesById = {};
       for (final uStr in prefs.getStringList(_kPendingEntryUpdates) ?? []) {
@@ -154,25 +161,50 @@ class GroceryService {
         } catch (_) {}
       }
 
+      final Set<String> pendingDeleteStoreIds = {};
+      final Set<String> pendingDeleteEntryIds = {};
+      for (final dStr in prefs.getStringList(_kPendingDeletes) ?? []) {
+        try {
+          final m = jsonDecode(dStr);
+          if (m['table'] == 'grocery_stores') pendingDeleteStoreIds.add(m['id'].toString());
+          if (m['table'] == 'grocery_entries') pendingDeleteEntryIds.add(m['id'].toString());
+        } catch (_) {}
+      }
+
+      final Map<String, List<GroceryEntry>> pendingCreatesByStore = {};
+      for (final eStr in prefs.getStringList(_kPendingEntries) ?? []) {
+        try {
+          final entry = GroceryEntry.fromJson(jsonDecode(eStr));
+          if (!pendingDeleteEntryIds.contains(entry.id)) {
+            pendingCreatesByStore.putIfAbsent(entry.storeId, () => []).add(
+                  pendingUpdatesById[entry.id] ?? entry,
+                );
+          }
+        } catch (_) {}
+      }
+
+      final List<GroceryStore> pendingStores = [];
+      for (final sStr in prefs.getStringList(_kPendingStores) ?? []) {
+        try {
+          final s = GroceryStore.fromJson(jsonDecode(sStr));
+          if (!pendingDeleteStoreIds.contains(s.id)) pendingStores.add(s);
+        } catch (_) {}
+      }
+
       final List<GroceryStore> stores = [];
       for (final s in storeRows) {
         final store = GroceryStore.fromJson(s);
-        final storeEntries = freshEntriesByStore[store.id] ?? [];
+        if (pendingDeleteStoreIds.contains(store.id)) continue;
 
-        for (int i = 0; i < storeEntries.length; i++) {
-          final pendingUpdate = pendingUpdatesById[storeEntries[i].id];
-          if (pendingUpdate != null) {
-            storeEntries[i] = pendingUpdate;
-          }
-        }
-        
-        // Preserve any local entry that is still pending
-        final localEntries = cachedEntriesByStore[store.id];
-        if (localEntries != null) {
-          for (final le in localEntries) {
-            if (!storeEntries.any((fe) => fe.id == le.id)) {
-              storeEntries.add(le);
-            }
+        final storeEntries = (freshEntriesByStore[store.id] ?? [])
+            .where((e) => !pendingDeleteEntryIds.contains(e.id))
+            .map((e) => pendingUpdatesById[e.id] ?? e)
+            .toList();
+
+        // Preserve any entry that is still in pending create queue
+        for (final pe in pendingCreatesByStore[store.id] ?? const <GroceryEntry>[]) {
+          if (!storeEntries.any((fe) => fe.id == pe.id)) {
+            storeEntries.add(pe);
           }
         }
         storeEntries.sort((a, b) => b.entryDate.compareTo(a.entryDate));
@@ -192,10 +224,34 @@ class GroceryService {
         stores.add(store);
       }
 
-      // Preserve any locally cached store that has not synced yet
-      for (final local in cachedStores) {
-        if (!stores.any((s) => s.id == local.id)) {
-          stores.add(local);
+      // Remove local entry caches for stores deleted from remote (unless pending locally)
+      final remoteStoreIds = stores.map((s) => s.id).toSet();
+      final pendingStoreIds = pendingStores.map((s) => s.id).toSet();
+      final cachedStoreKeys = cachedEntriesByStore.keys.toList();
+      for (final oldStoreId in cachedStoreKeys) {
+        if (!remoteStoreIds.contains(oldStoreId) && !pendingStoreIds.contains(oldStoreId)) {
+          cachedEntriesByStore.remove(oldStoreId);
+          prefs.remove('$_kCachedEntriesPrefix$oldStoreId');
+        }
+      }
+
+      // Preserve ONLY locally queued pending stores that have not synced yet
+      for (final pending in pendingStores) {
+        if (!stores.any((s) => s.id == pending.id)) {
+          final pEntries = (pendingCreatesByStore[pending.id] ?? cachedEntriesByStore[pending.id] ?? [])
+              .where((e) => !pendingDeleteEntryIds.contains(e.id))
+              .toList();
+          cachedEntriesByStore[pending.id] = pEntries;
+          double udhaar = 0.0;
+          double chukaya = 0.0;
+          for (final entry in pEntries) {
+            if (entry.isUdhaar) udhaar += entry.amount;
+            if (entry.isChukaya) chukaya += entry.amount;
+          }
+          pending.totalUdhaar = udhaar;
+          pending.totalChukaya = chukaya;
+          pending.entriesCount = pEntries.length;
+          stores.add(pending);
         }
       }
 
@@ -268,30 +324,39 @@ class GroceryService {
           .eq('store_id', storeId)
           .order('entry_date', ascending: false);
 
-      final list = (res as List).map((e) => GroceryEntry.fromJson(e)).toList();
-
-      // Overlay any local pending updates and preserve entries not yet pushed
       final prefs = await SharedPreferences.getInstance();
-      final pendingUpdateIds = <String>{};
-      for (final uStr in prefs.getStringList(_kPendingEntryUpdates) ?? []) {
+      final pendingDeleteEntryIds = <String>{};
+      for (final dStr in prefs.getStringList(_kPendingDeletes) ?? []) {
         try {
-          final updated = GroceryEntry.fromJson(jsonDecode(uStr));
-          if (updated.storeId == storeId) {
-            pendingUpdateIds.add(updated.id);
-            final idx = list.indexWhere((r) => r.id == updated.id);
-            if (idx != -1) {
-              list[idx] = updated;
-            }
-          }
+          final m = jsonDecode(dStr);
+          if (m['table'] == 'grocery_entries') pendingDeleteEntryIds.add(m['id'].toString());
         } catch (_) {}
       }
 
-      if (existing != null) {
-        for (final local in existing) {
-          if (!list.any((remote) => remote.id == local.id) && !pendingUpdateIds.contains(local.id)) {
-            list.add(local);
+      final pendingUpdateById = <String, GroceryEntry>{};
+      for (final uStr in prefs.getStringList(_kPendingEntryUpdates) ?? []) {
+        try {
+          final updated = GroceryEntry.fromJson(jsonDecode(uStr));
+          if (updated.storeId == storeId) pendingUpdateById[updated.id] = updated;
+        } catch (_) {}
+      }
+
+      final list = (res as List)
+          .map((e) => GroceryEntry.fromJson(e))
+          .where((e) => !pendingDeleteEntryIds.contains(e.id))
+          .map((e) => pendingUpdateById[e.id] ?? e)
+          .toList();
+
+      // Add ONLY pending local creates for this store that have not synced yet
+      for (final eStr in prefs.getStringList(_kPendingEntries) ?? []) {
+        try {
+          final pendingEntry = GroceryEntry.fromJson(jsonDecode(eStr));
+          if (pendingEntry.storeId == storeId &&
+              !pendingDeleteEntryIds.contains(pendingEntry.id) &&
+              !list.any((remote) => remote.id == pendingEntry.id)) {
+            list.add(pendingUpdateById[pendingEntry.id] ?? pendingEntry);
           }
-        }
+        } catch (_) {}
       }
       list.sort((a, b) => b.entryDate.compareTo(a.entryDate));
 
@@ -470,9 +535,24 @@ class GroceryService {
       await _recalculateStoreTotals(storeId);
     }
 
-    // Remove any queued offline updates for this entry
+    // Remove any queued offline creates/updates for this entry
+    bool wasUnsyncedLocalOnly = false;
     try {
       final prefs = await SharedPreferences.getInstance();
+      final pendingCreates = prefs.getStringList(_kPendingEntries) ?? [];
+      final beforeLen = pendingCreates.length;
+      pendingCreates.removeWhere((e) {
+        try {
+          return (jsonDecode(e)['id']?.toString() ?? '') == entryId;
+        } catch (_) {
+          return false;
+        }
+      });
+      if (pendingCreates.length < beforeLen) {
+        wasUnsyncedLocalOnly = true;
+        await prefs.setStringList(_kPendingEntries, pendingCreates);
+      }
+
       final updates = prefs.getStringList(_kPendingEntryUpdates) ?? [];
       if (updates.isNotEmpty) {
         final filtered = updates.where((u) {
@@ -484,18 +564,21 @@ class GroceryService {
         }).toList();
         await prefs.setStringList(_kPendingEntryUpdates, filtered);
       }
+      await SyncService.updatePendingCount();
     } catch (_) {}
 
     dataVersion.value++;
 
     // 2. Delete on cloud or queue
     if (ConnectivityService().isOnline.value) {
-      try {
-        await _client.from('grocery_entries').delete().eq('id', entryId);
-      } catch (_) {
-        await _queuePendingDelete('grocery_entries', entryId);
+      if (!wasUnsyncedLocalOnly) {
+        try {
+          await _client.from('grocery_entries').delete().eq('id', entryId);
+        } catch (_) {
+          await _queuePendingDelete('grocery_entries', entryId);
+        }
       }
-    } else {
+    } else if (!wasUnsyncedLocalOnly) {
       await _queuePendingDelete('grocery_entries', entryId);
     }
   }
@@ -507,16 +590,56 @@ class GroceryService {
     dataVersion.value++;
     await _saveStoresCache();
 
+    bool wasUnsyncedLocalOnly = false;
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('$_kCachedEntriesPrefix$storeId');
 
-    if (ConnectivityService().isOnline.value) {
-      try {
-        await _client.from('grocery_stores').delete().eq('id', storeId);
-      } catch (_) {
-        await _queuePendingDelete('grocery_stores', storeId);
+    try {
+      final pendingStores = prefs.getStringList(_kPendingStores) ?? [];
+      final beforeLen = pendingStores.length;
+      pendingStores.removeWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == storeId;
+        } catch (_) {
+          return false;
+        }
+      });
+      if (pendingStores.length < beforeLen) {
+        wasUnsyncedLocalOnly = true;
+        await prefs.setStringList(_kPendingStores, pendingStores);
       }
-    } else {
+
+      final pendingEntries = prefs.getStringList(_kPendingEntries) ?? [];
+      pendingEntries.removeWhere((e) {
+        try {
+          return (jsonDecode(e)['store_id']?.toString() ?? '') == storeId;
+        } catch (_) {
+          return false;
+        }
+      });
+      await prefs.setStringList(_kPendingEntries, pendingEntries);
+
+      final pendingUpdates = prefs.getStringList(_kPendingEntryUpdates) ?? [];
+      pendingUpdates.removeWhere((u) {
+        try {
+          return (jsonDecode(u)['store_id']?.toString() ?? '') == storeId;
+        } catch (_) {
+          return false;
+        }
+      });
+      await prefs.setStringList(_kPendingEntryUpdates, pendingUpdates);
+      await SyncService.updatePendingCount();
+    } catch (_) {}
+
+    if (ConnectivityService().isOnline.value) {
+      if (!wasUnsyncedLocalOnly) {
+        try {
+          await _client.from('grocery_stores').delete().eq('id', storeId);
+        } catch (_) {
+          await _queuePendingDelete('grocery_stores', storeId);
+        }
+      }
+    } else if (!wasUnsyncedLocalOnly) {
       await _queuePendingDelete('grocery_stores', storeId);
     }
   }
@@ -528,8 +651,16 @@ class GroceryService {
     try {
       final prefs = await SharedPreferences.getInstance();
       final list = prefs.getStringList(_kPendingStores) ?? [];
+      list.removeWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == store.id;
+        } catch (_) {
+          return false;
+        }
+      });
       list.add(jsonEncode(store.toJson()));
       await prefs.setStringList(_kPendingStores, list);
+      await SyncService.updatePendingCount();
     } catch (_) {}
   }
 
@@ -537,14 +668,37 @@ class GroceryService {
     try {
       final prefs = await SharedPreferences.getInstance();
       final list = prefs.getStringList(_kPendingEntries) ?? [];
+      list.removeWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == entry.id;
+        } catch (_) {
+          return false;
+        }
+      });
       list.add(jsonEncode(entry.toJson()));
       await prefs.setStringList(_kPendingEntries, list);
+      await SyncService.updatePendingCount();
     } catch (_) {}
   }
 
   static Future<void> _queuePendingEntryUpdate(GroceryEntry entry) async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      final pendingCreates = prefs.getStringList(_kPendingEntries) ?? [];
+      final createIdx = pendingCreates.indexWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == entry.id;
+        } catch (_) {
+          return false;
+        }
+      });
+      if (createIdx != -1) {
+        pendingCreates[createIdx] = jsonEncode(entry.toJson());
+        await prefs.setStringList(_kPendingEntries, pendingCreates);
+        await SyncService.updatePendingCount();
+        return;
+      }
+
       final list = prefs.getStringList(_kPendingEntryUpdates) ?? [];
       list.removeWhere((item) {
         try {
@@ -555,6 +709,7 @@ class GroceryService {
       });
       list.add(jsonEncode(entry.toJson()));
       await prefs.setStringList(_kPendingEntryUpdates, list);
+      await SyncService.updatePendingCount();
     } catch (_) {}
   }
 
@@ -562,18 +717,55 @@ class GroceryService {
     try {
       final prefs = await SharedPreferences.getInstance();
       final list = prefs.getStringList(_kPendingDeletes) ?? [];
-      list.add(jsonEncode({'table': table, 'id': id}));
-      await prefs.setStringList(_kPendingDeletes, list);
+      final alreadyExists = list.any((s) {
+        try {
+          final m = jsonDecode(s);
+          return m['table'] == table && m['id'] == id;
+        } catch (_) {
+          return false;
+        }
+      });
+      if (!alreadyExists) {
+        list.add(jsonEncode({'table': table, 'id': id}));
+        await prefs.setStringList(_kPendingDeletes, list);
+        await SyncService.updatePendingCount();
+      }
     } catch (_) {}
   }
 
-  /// Flush pending offline changes when internet connectivity is re-established
-  static Future<void> syncPending() async {
+  /// Flush pending offline changes when internet connectivity is re-established (concurrency-safe)
+  static Future<void> syncPending() {
+    if (!ConnectivityService().isOnline.value) return Future.value();
+    if (_syncPendingFuture != null) return _syncPendingFuture!;
+    _syncPendingFuture = _performSyncPending().whenComplete(() {
+      _syncPendingFuture = null;
+    });
+    return _syncPendingFuture!;
+  }
+
+  static Future<void> _performSyncPending() async {
     if (!ConnectivityService().isOnline.value) return;
 
     try {
       final prefs = await SharedPreferences.getInstance();
       final currentUid = AuthService.currentUserId;
+
+      // 0. Flush pending deletes FIRST
+      final pendingDeletes = prefs.getStringList(_kPendingDeletes) ?? [];
+      if (pendingDeletes.isNotEmpty) {
+        final List<String> remaining = [];
+        for (final dStr in pendingDeletes) {
+          try {
+            final map = jsonDecode(dStr);
+            final table = map['table'] as String;
+            final id = map['id'] as String;
+            await _client.from(table).delete().eq('id', id);
+          } catch (e) {
+            remaining.add(dStr);
+          }
+        }
+        await prefs.setStringList(_kPendingDeletes, remaining);
+      }
 
       // 1. Flush pending stores
       final pendingStores = prefs.getStringList(_kPendingStores) ?? [];
@@ -631,25 +823,10 @@ class GroceryService {
         }
         await prefs.setStringList(_kPendingEntryUpdates, remaining);
       }
-
-      // 4. Flush pending deletes
-      final pendingDeletes = prefs.getStringList(_kPendingDeletes) ?? [];
-      if (pendingDeletes.isNotEmpty) {
-        final List<String> remaining = [];
-        for (final dStr in pendingDeletes) {
-          try {
-            final map = jsonDecode(dStr);
-            final table = map['table'] as String;
-            final id = map['id'] as String;
-            await _client.from(table).delete().eq('id', id);
-          } catch (e) {
-            remaining.add(dStr);
-          }
-        }
-        await prefs.setStringList(_kPendingDeletes, remaining);
-      }
     } catch (e) {
       debugPrint('Grocery syncPending notice: $e');
+    } finally {
+      await SyncService.updatePendingCount();
     }
   }
 
@@ -679,6 +856,7 @@ class GroceryService {
       for (final k in keys) {
         await prefs.remove(k);
       }
+      await SyncService.updatePendingCount();
     } catch (_) {}
   }
 }

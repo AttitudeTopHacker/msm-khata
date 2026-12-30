@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../models/person.dart';
+import '../services/account_service.dart';
+import '../services/connectivity_service.dart';
 import '../services/sync_service.dart';
 import '../widgets/adaptive_refresh_indicator.dart';
 import '../widgets/shimmer_loading.dart';
@@ -24,21 +26,27 @@ class _PersonsScreenState extends State<PersonsScreen> {
   void initState() {
     super.initState();
     SyncService.dataVersion.addListener(_onDataVersionChanged);
+    AccountService.activeAccountNotifier.addListener(_onAccountChanged);
     _loadPersons();
   }
 
   @override
   void dispose() {
     SyncService.dataVersion.removeListener(_onDataVersionChanged);
+    AccountService.activeAccountNotifier.removeListener(_onAccountChanged);
     super.dispose();
+  }
+
+  void _onAccountChanged() {
+    if (mounted) {
+      _onDataVersionChanged();
+      _loadPersons();
+    }
   }
 
   void _onDataVersionChanged() {
     if (mounted) {
-      final cached = SyncService.cachedPersons;
-      final filtered = _statusFilter == null
-          ? cached
-          : cached.where((p) => p.status == _statusFilter).toList();
+      final filtered = SyncService.getFilteredCachedPersons(status: _statusFilter);
       setState(() {
         _personsFuture = Future.value(filtered);
       });
@@ -48,6 +56,10 @@ class _PersonsScreenState extends State<PersonsScreen> {
   Future<void> _loadPersons() async {
     if (_isSyncing) return;
     setState(() => _isSyncing = true);
+    final isOnline = await ConnectivityService.checkNow();
+    if (isOnline) {
+      await SyncService.syncPending();
+    }
     final f = SyncService.syncPersons(status: _statusFilter);
     setState(() {
       _personsFuture = f;

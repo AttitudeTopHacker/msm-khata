@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../models/transaction.dart';
-import '../services/connectivity_service.dart';
 import '../services/policy_service.dart';
 import '../services/sync_service.dart';
 import '../screens/add_transaction_screen.dart';
@@ -467,28 +466,6 @@ class _TransactionDetailSheetState extends State<TransactionDetailSheet> {
   }
 
   void _handleDelete() async {
-    if (!ConnectivityService().isOnline.value) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          behavior: SnackBarBehavior.floating,
-          backgroundColor: Color(0xFFEF4444),
-          content: Row(
-            children: [
-              Icon(Icons.wifi_off_rounded, color: Colors.white, size: 20),
-              SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  'You are offline. To protect ledger integrity, please delete entries only when connected.',
-                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
-                ),
-              ),
-            ],
-          ),
-        ),
-      );
-      return;
-    }
-
     if (!PolicyService.canDeleteEntry) {
       PolicyService.showRestrictedDialog(
         context,

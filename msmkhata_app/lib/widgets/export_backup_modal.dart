@@ -2,10 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/grocery_item.dart';
-import '../models/stats.dart';
 import '../services/api_service.dart';
 import '../services/auth_service.dart';
 import '../services/account_service.dart';
+import '../services/connectivity_service.dart';
 import '../services/grocery_service.dart';
 import '../services/routine_service.dart';
 import '../services/grocery_pdf_service.dart';
@@ -457,10 +457,11 @@ class _ExportBackupModalState extends State<ExportBackupModal> {
                 progress: currentIdx / (totalToUpload + 0.5),
               );
               try {
-                var stats = SyncService.cachedStats;
-                var txs = SyncService.cachedTransactions
-                    .where((t) => t.accountId == book.id)
-                    .toList();
+                var stats = (book.id == AccountService.activeAccountNotifier.value.id &&
+                        SyncService.cachedStats != null)
+                    ? SyncService.cachedStats!
+                    : SyncService.recalculateStatsLocally(accountId: book.id);
+                var txs = SyncService.getFilteredCachedTransactions(accountId: book.id);
                 try {
                   stats = await ApiService.getDashboardStats(accountId: book.id);
                   final freshTxs = await ApiService.getTransactions(accountId: book.id, limit: 300);
@@ -468,25 +469,7 @@ class _ExportBackupModalState extends State<ExportBackupModal> {
                 } catch (_) {}
 
                 final pdfBytes = await PdfExportService.generateA4PdfBytes(
-                  stats: stats ??
-                      DashboardStats(
-                        netAccountBalance: 0,
-                        totalMoneyIn: 0,
-                        totalMoneyOut: 0,
-                        totalReceivable: 0,
-                        totalPayable: 0,
-                        netLenDenPosition: 0,
-                        totalIncome: 0,
-                        totalExpense: 0,
-                        netSavings: 0,
-                        peopleToReceiveCount: 0,
-                        peopleToPayCount: 0,
-                        totalTransactionsCount: txs.length,
-                        categoryBreakdown: const [],
-                        topDebtors: const [],
-                        topCreditors: const [],
-                        monthlyTrends: const [],
-                      ),
+                  stats: stats,
                   transactions: txs,
                   isFastMode: false,
                 );
@@ -533,7 +516,12 @@ class _ExportBackupModalState extends State<ExportBackupModal> {
                 progress: currentIdx / (totalToUpload + 0.5),
               );
               try {
-                final entries = GroceryService.cachedEntriesByStore[store.id] ?? <GroceryEntry>[];
+                var entries = GroceryService.cachedEntriesByStore[store.id] ?? <GroceryEntry>[];
+                if (ConnectivityService().isOnline.value) {
+                  try {
+                    entries = await GroceryService.fetchEntries(store.id);
+                  } catch (_) {}
+                }
                 final pdfBytes = await GroceryPdfService.generateStorePdfBytes(store: store, entries: entries);
                 final cleanName = store.storeName.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
                 final dateStr = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
@@ -573,7 +561,12 @@ class _ExportBackupModalState extends State<ExportBackupModal> {
               progress: currentIdx / (totalToUpload + 0.5),
             );
             try {
-              final entries = RoutineService.cachedEntries;
+              var entries = RoutineService.cachedEntries;
+              if (ConnectivityService().isOnline.value) {
+                try {
+                  entries = await RoutineService.fetchEntries();
+                } catch (_) {}
+              }
               final pdfBytes = await RoutinePdfService.generateRoutinePdfBytes(entries: entries);
               final dateStr = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
               final fileName = 'msmkhata_daily_routine_$dateStr.pdf';

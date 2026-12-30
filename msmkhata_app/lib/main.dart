@@ -38,7 +38,10 @@ void main(List<String> args) async {
     debugPrint('Supabase init notice: $e');
   }
 
-  // Restore local offline cache for 0ms instant display in parallel
+  // Determine accurate online/offline state first so startup services don't race against default false
+  await ConnectivityService().initializeFast();
+
+  // Restore local offline cache & services in parallel
   await Future.wait([
     AuthService.initialize(),
     SyncService.initialize(),
@@ -49,7 +52,6 @@ void main(List<String> args) async {
     ThemeService.initialize(),
     SecurityService.initialize(),
     RoutineService.initialize(),
-    ConnectivityService().initializeFast(),
   ]);
 
   // Handle initial command-line deep link argument on Desktop (Linux / Windows)
@@ -74,7 +76,7 @@ void main(List<String> args) async {
     onStatusChanged: (isOnline) async {
       int flushed = 0;
       if (isOnline) {
-        AuthService.ensureSessionRefreshed();
+        await AuthService.ensureSessionRefreshed();
         flushed = await SyncService.syncPending();
       }
       final messenger = rootScaffoldMessengerKey.currentState;

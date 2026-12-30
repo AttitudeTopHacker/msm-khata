@@ -112,7 +112,17 @@ class SyncStatusBadge extends StatelessWidget {
                 }
 
                 return InkWell(
-                  onTap: syncing ? null : (onSync ?? () => SyncService.syncAll()),
+                  onTap: syncing
+                      ? null
+                      : () async {
+                          final online = await ConnectivityService.checkNow();
+                          if (onSync != null) {
+                            onSync!();
+                          } else if (online) {
+                            await SyncService.syncPending();
+                            await SyncService.syncAll();
+                          }
+                        },
                   borderRadius: BorderRadius.circular(12),
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2.5),

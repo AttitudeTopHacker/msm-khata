@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../models/transaction.dart';
+import '../services/account_service.dart';
 import '../services/api_service.dart';
 import '../services/sync_service.dart';
 import '../widgets/adaptive_refresh_indicator.dart';
@@ -44,20 +45,17 @@ class _HistoryScreenState extends State<HistoryScreen> {
       _selectedType = widget.initialTypeFilter!;
     }
 
-    // 0ms instant display from local offline cache
-    if (SyncService.cachedTransactions.isNotEmpty) {
-      _allTransactions = List.from(SyncService.cachedTransactions);
-      _applyFilters();
-      _transactionsFuture = Future.value(_allTransactions);
-    } else {
-      _transactionsFuture = Future.value([]);
-    }
+    // 0ms instant display from local offline cache (scoped to active account book)
+    _allTransactions = SyncService.getFilteredCachedTransactions();
+    _applyFilters();
+    _transactionsFuture = Future.value(_allTransactions);
 
     // Infinite scroll listener
     _scrollController.addListener(_onScroll);
 
-    // Listen for reactive sync updates across tabs
+    // Listen for reactive sync updates and account switches across tabs
     SyncService.dataVersion.addListener(_onDataVersionChanged);
+    AccountService.activeAccountNotifier.addListener(_onAccountChanged);
 
     _loadTransactions();
   }
@@ -67,13 +65,24 @@ class _HistoryScreenState extends State<HistoryScreen> {
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     SyncService.dataVersion.removeListener(_onDataVersionChanged);
+    AccountService.activeAccountNotifier.removeListener(_onAccountChanged);
     super.dispose();
+  }
+
+  void _onAccountChanged() {
+    if (mounted) {
+      setState(() {
+        _allTransactions = SyncService.getFilteredCachedTransactions();
+        _applyFilters();
+      });
+      _loadTransactions();
+    }
   }
 
   void _onDataVersionChanged() {
     if (mounted) {
       setState(() {
-        _allTransactions = List.from(SyncService.cachedTransactions);
+        _allTransactions = SyncService.getFilteredCachedTransactions();
         _applyFilters();
       });
     }
@@ -95,7 +104,10 @@ class _HistoryScreenState extends State<HistoryScreen> {
       _isSyncing = true;
       _hasMore = true;
     });
-    ConnectivityService.checkNow();
+    final isOnline = await ConnectivityService.checkNow();
+    if (isOnline) {
+      await SyncService.syncPending();
+    }
     try {
       final list = await SyncService.syncTransactions(
         limit: 5000,
@@ -104,8 +116,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
       );
       if (mounted) {
         setState(() {
-          _hasMore = list.length >= 100;
-          _allTransactions = List.from(SyncService.cachedTransactions);
+          _hasMore = list.length >= 5000;
+          _allTransactions = SyncService.getFilteredCachedTransactions();
           _applyFilters();
           _transactionsFuture = Future.value(_allTransactions);
         });
@@ -129,7 +141,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
           if (nextBatch.length < _pageSize) {
             _hasMore = false;
           }
-          _allTransactions = List.from(SyncService.cachedTransactions);
+          _allTransactions = SyncService.getFilteredCachedTransactions();
           _applyFilters();
         });
       }

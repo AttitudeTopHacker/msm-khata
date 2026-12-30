@@ -122,7 +122,8 @@ class _CategoryTransactionsSheetState extends State<CategoryTransactionsSheet> {
   }
 
   List<TransactionItem> _getFilteredTransactions() {
-    final allCategoryTx = SyncService.cachedTransactions.where(_matchesCategory).toList();
+    final allCategoryTx =
+        SyncService.getFilteredCachedTransactions().where(_matchesCategory).toList();
 
     // Apply search filter
     List<TransactionItem> list = allCategoryTx;
@@ -190,7 +191,8 @@ class _CategoryTransactionsSheetState extends State<CategoryTransactionsSheet> {
       categoryColorHex: widget.category.color,
     );
 
-    final allMatching = SyncService.cachedTransactions.where(_matchesCategory).toList();
+    final allMatching =
+        SyncService.getFilteredCachedTransactions().where(_matchesCategory).toList();
     final totalSpentInCat = allMatching.fold<double>(0.0, (sum, tx) => sum + tx.amount);
 
     final filteredList = _getFilteredTransactions();

@@ -80,16 +80,25 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   void _onDataVersionChanged() {
     if (mounted) {
+      final activeId = AccountService.activeAccountNotifier.value.id;
       setState(() {
-        final currentStats = SyncService.cachedStats ?? SyncService.recalculateStatsLocally();
+        final currentStats = (SyncService.cachedStats != null &&
+                SyncService.cachedStats!.activeAccountId == activeId)
+            ? SyncService.cachedStats!
+            : SyncService.recalculateStatsLocally(accountId: activeId);
         _statsFuture = Future.value(currentStats);
-        _transactionsFuture = Future.value(List.from(SyncService.cachedTransactions));
+        _transactionsFuture = Future.value(SyncService.getFilteredCachedTransactions(accountId: activeId));
       });
     }
   }
 
   void _onAccountChanged() {
     if (mounted) {
+      final activeId = AccountService.activeAccountNotifier.value.id;
+      setState(() {
+        _statsFuture = Future.value(SyncService.recalculateStatsLocally(accountId: activeId));
+        _transactionsFuture = Future.value(SyncService.getFilteredCachedTransactions(accountId: activeId));
+      });
       _refreshData();
     }
   }
@@ -100,17 +109,24 @@ class _DashboardScreenState extends State<DashboardScreen> {
       try {
         final s = await SyncService.syncStats();
         if (s != null) return s;
-        return await ApiService.getDashboardStats(accountId: activeId);
       } catch (_) {}
     }
-    return SyncService.cachedStats ?? SyncService.recalculateStatsLocally(accountId: activeId);
+    return (SyncService.cachedStats != null &&
+            SyncService.cachedStats!.activeAccountId == activeId)
+        ? SyncService.cachedStats!
+        : SyncService.recalculateStatsLocally(accountId: activeId);
   }
 
   Future<void> _refreshData() async {
     if (_isSyncing) return;
     setState(() => _isSyncing = true);
-    // Refresh connectivity state on data refresh
-    ConnectivityService.checkNow();
+    // Verify real connectivity first before firing cloud sync
+    final isOnline = await ConnectivityService.checkNow();
+    if (isOnline) {
+      await AuthService.ensureSessionRefreshed();
+      await SyncService.syncPending();
+      await AccountService.syncAccounts();
+    }
     final stats = _getStats();
     final txs = SyncService.syncTransactions(limit: 5000, offset: 0);
     setState(() {
@@ -119,6 +135,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
     });
     try {
       await Future.wait([stats, txs]);
+      if (isOnline) {
+        await SyncService.syncPersons();
+      }
     } catch (_) {
     } finally {
       if (mounted) setState(() => _isSyncing = false);

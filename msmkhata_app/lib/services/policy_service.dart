@@ -28,6 +28,7 @@ class PolicyService {
   static bool get canEditDate => allowDateEditNotifier.value;
 
   static bool _initialized = false;
+  static bool _connectivityListenerAdded = false;
 
   /// Initialize and restore policy cache from storage & cloud
   static Future<void> initialize() async {
@@ -39,6 +40,15 @@ class PolicyService {
       allowEntryUpdateNotifier.value = prefs.getBool(_kAllowEntryUpdate) ?? true;
       allowEntryDeleteNotifier.value = prefs.getBool(_kAllowEntryDelete) ?? true;
       allowDateEditNotifier.value = prefs.getBool(_kAllowDateEdit) ?? true;
+
+      if (!_connectivityListenerAdded) {
+        _connectivityListenerAdded = true;
+        ConnectivityService().isOnline.addListener(() {
+          if (ConnectivityService().isOnline.value) {
+            fetchPolicies().catchError((e) => debugPrint('PolicyService reconnect fetch notice: $e'));
+          }
+        });
+      }
 
       // Fetch fresh policies from cloud asynchronously without blocking cold startup
       if (ConnectivityService().isOnline.value) {
@@ -52,8 +62,10 @@ class PolicyService {
     }
   }
 
-  /// Fetch policies from Supabase / Backend
+  /// Fetch policies from Supabase (skips offline / no unnecessary Render wait)
   static Future<void> fetchPolicies() async {
+    if (!ConnectivityService().isOnline.value) return;
+
     try {
       // 1. Direct fetch via Supabase Client
       final client = Supabase.instance.client;
@@ -77,8 +89,8 @@ class PolicyService {
           }
         }
         policyVersion.value++;
-        return;
       }
+      return;
     } catch (e) {
       debugPrint('PolicyService cloud fetch notice: $e');
     }

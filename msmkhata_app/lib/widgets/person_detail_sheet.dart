@@ -48,12 +48,13 @@ class PersonDetailSheet {
       builder: (sheetContext) {
         return StatefulBuilder(
           builder: (context, setSheetState) {
-            // Live retrieve latest person state from cachedPersons
+            // Live retrieve latest person state from active account's scoped transactions
+            final scopedTxs = SyncService.getFilteredCachedTransactions();
             final currentPerson = SyncService.cachedPersons.firstWhere(
               (p) => (person.id.isNotEmpty && p.id == person.id) ||
                   p.name.trim().toLowerCase() == person.name.trim().toLowerCase(),
               orElse: () {
-                final pTxs = SyncService.cachedTransactions.where((t) {
+                final pTxs = scopedTxs.where((t) {
                   final matchesId = t.personId != null && t.personId == person.id && person.id.isNotEmpty;
                   final matchesName = t.personName != null &&
                       t.personName!.trim().toLowerCase() == person.name.trim().toLowerCase();
@@ -87,8 +88,8 @@ class PersonDetailSheet {
                     ? const Color(0xFFEF4444)
                     : const Color(0xFF64748B);
 
-            // Filter transactions involving this person
-            final personTxList = SyncService.cachedTransactions.where((t) {
+            // Filter transactions involving this person within active account book
+            final personTxList = scopedTxs.where((t) {
               final matchesId = t.personId != null && t.personId == currentPerson.id && currentPerson.id.isNotEmpty;
               final matchesName = t.personName != null &&
                   t.personName!.trim().toLowerCase() == currentPerson.name.trim().toLowerCase();

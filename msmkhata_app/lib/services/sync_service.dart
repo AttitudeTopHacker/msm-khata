@@ -26,6 +26,7 @@ class SyncService {
   static const String _kStatsKey = 'msm_cache_dashboard_stats';
   static const String _kTransactionsKey = 'msm_cache_transactions';
   static const String _kPersonsKey = 'msm_cache_persons';
+  static const String _kCategoriesKey = 'msm_cache_categories';
   static const String _kLastSyncKey = 'msm_cache_last_sync_timestamp';
 
   // Offline Pending Queues
@@ -33,6 +34,8 @@ class SyncService {
   static const String _kPendingTransactionUpdates = 'msm_cache_pending_tx_updates';
   static const String _kPendingTransactionDeletes = 'msm_cache_pending_tx_deletes';
   static const String _kPendingCategories = 'msm_cache_pending_categories';
+  static const String _kPendingCategoryUpdates = 'msm_cache_pending_cat_updates';
+  static const String _kPendingCategoryDeletes = 'msm_cache_pending_cat_deletes';
   static const String _kPendingPersons = 'msm_cache_pending_persons';
 
   // In-memory state cache
@@ -47,6 +50,8 @@ class SyncService {
   static final ValueNotifier<int> pendingCountNotifier = ValueNotifier<int>(0);
 
   static bool _initialized = false;
+  static bool _connectivityListenerAdded = false;
+  static Future<int>? _syncPendingFuture;
 
   static final RegExp _uuidRegex = RegExp(
     r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
@@ -71,8 +76,11 @@ class SyncService {
       count += (prefs.getStringList(_kPendingTransactionUpdates) ?? []).length;
       count += (prefs.getStringList(_kPendingTransactionDeletes) ?? []).length;
       count += (prefs.getStringList(_kPendingCategories) ?? []).length;
+      count += (prefs.getStringList(_kPendingCategoryUpdates) ?? []).length;
+      count += (prefs.getStringList(_kPendingCategoryDeletes) ?? []).length;
       count += (prefs.getStringList(_kPendingPersons) ?? []).length;
       count += (prefs.getStringList('msm_cache_grocery_pending_entries') ?? []).length;
+      count += (prefs.getStringList('msm_cache_grocery_pending_entry_updates') ?? []).length;
       count += (prefs.getStringList('msm_cache_grocery_pending_stores') ?? []).length;
       count += (prefs.getStringList('msm_cache_grocery_pending_deletes') ?? []).length;
       count += (prefs.getStringList('msm_cache_pending_routine_entries') ?? []).length;
@@ -85,6 +93,129 @@ class SyncService {
       return count;
     } catch (_) {
       return pendingCountNotifier.value;
+    }
+  }
+
+  static bool _matchesAccount(String txAccountId, String activeAccountId) {
+    if (activeAccountId == 'all' || activeAccountId.isEmpty) return true;
+    return txAccountId == activeAccountId ||
+        (activeAccountId == 'main' && (txAccountId.isEmpty || txAccountId == 'main'));
+  }
+
+  /// Return cached transactions filtered safely by account book and optional filters
+  static List<TransactionItem> getFilteredCachedTransactions({
+    String? accountId,
+    String? personId,
+    String? type,
+    String? startDate,
+    String? endDate,
+  }) {
+    final activeId = accountId ?? AccountService.activeAccountNotifier.value.id;
+    return cachedTransactions.where((tx) {
+      if (!_matchesAccount(tx.accountId, activeId)) return false;
+      if (personId != null && personId.isNotEmpty && tx.personId != personId) return false;
+      if (type != null && type.isNotEmpty && tx.type.toUpperCase() != type.toUpperCase()) {
+        return false;
+      }
+      final d = tx.transactionDate ?? '';
+      if (startDate != null && startDate.isNotEmpty && d.compareTo(startDate) < 0) return false;
+      if (endDate != null && endDate.isNotEmpty && d.compareTo(endDate) > 0) return false;
+      return true;
+    }).toList();
+  }
+
+  /// Return cached persons filtered by status and active account book
+  static List<Person> getFilteredCachedPersons({String? status, String? accountId}) {
+    final activeId = accountId ?? AccountService.activeAccountNotifier.value.id;
+    final list = _computePersonsFromTransactions(
+      accountId: activeId,
+      basePersons: cachedPersons,
+    );
+    if (status != null && status.isNotEmpty) {
+      return list.where((p) => p.status == status.toUpperCase()).toList();
+    }
+    return list;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Persistent Offline Category Cache & Overlay Helpers
+  // ---------------------------------------------------------------------------
+  static Future<List<Category>> getCachedCategories() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_kCategoriesKey);
+      if (raw != null && raw.isNotEmpty) {
+        final List<dynamic> decoded = jsonDecode(raw);
+        return decoded.map((e) => Category.fromJson(e as Map<String, dynamic>)).toList();
+      }
+    } catch (_) {}
+    return [];
+  }
+
+  static Future<void> saveCachedCategories(List<Category> list) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kCategoriesKey, jsonEncode(list.map((c) => c.toJson()).toList()));
+    } catch (_) {}
+  }
+
+  static Future<void> upsertCategoryInLocalCache(Category cat) async {
+    var list = await getCachedCategories();
+    if (list.isEmpty) {
+      list = List<Category>.from(ApiService.defaultCategories);
+    }
+    final idx = list.indexWhere(
+      (c) => c.id == cat.id || c.name.trim().toLowerCase() == cat.name.trim().toLowerCase(),
+    );
+    if (idx != -1) {
+      list[idx] = cat;
+    } else {
+      list.insert(0, cat);
+    }
+    await saveCachedCategories(list);
+  }
+
+  static Future<void> removeCategoryFromLocalCache(String id) async {
+    var list = await getCachedCategories();
+    if (list.isEmpty) {
+      list = List<Category>.from(ApiService.defaultCategories);
+    }
+    list.removeWhere((c) => c.id == id);
+    await saveCachedCategories(list);
+  }
+
+  static Future<List<Category>> overlayPendingCategories(List<Category> remote) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final deletedIds = (prefs.getStringList(_kPendingCategoryDeletes) ?? []).toSet();
+      final updates = <String, Category>{};
+      for (final s in prefs.getStringList(_kPendingCategoryUpdates) ?? []) {
+        try {
+          final c = Category.fromJson(jsonDecode(s) as Map<String, dynamic>);
+          updates[c.id] = c;
+        } catch (_) {}
+      }
+      final creates = <Category>[];
+      for (final s in prefs.getStringList(_kPendingCategories) ?? []) {
+        try {
+          creates.add(Category.fromJson(jsonDecode(s) as Map<String, dynamic>));
+        } catch (_) {}
+      }
+
+      final result = <Category>[];
+      for (final c in remote) {
+        if (deletedIds.contains(c.id)) continue;
+        result.add(updates[c.id] ?? c);
+      }
+      for (final c in creates) {
+        if (deletedIds.contains(c.id)) continue;
+        if (!result.any((r) => r.id == c.id || r.name.toLowerCase() == c.name.toLowerCase())) {
+          result.insert(0, updates[c.id] ?? c);
+        }
+      }
+      return result;
+    } catch (_) {
+      return remote;
     }
   }
 
@@ -182,10 +313,16 @@ class SyncService {
       );
     }).toList();
 
-    // Ensure person balances are up to date
-    recalculatePersonsLocally();
+    // Ensure person balances are calculated for the matching book & exclude settled entries
+    final scopedPersons = _computePersonsFromTransactions(
+      accountId: activeId,
+      basePersons: cachedPersons,
+    );
+    if (accountId == null || activeId == AccountService.activeAccountNotifier.value.id) {
+      cachedPersons = scopedPersons;
+    }
 
-    final debtors = cachedPersons
+    final debtors = scopedPersons
         .where((p) => p.netBalance > 0)
         .toList()
       ..sort((a, b) => b.netBalance.compareTo(a.netBalance));
@@ -198,7 +335,7 @@ class SyncService {
       status: 'OWES_YOU',
     )).toList();
 
-    final creditors = cachedPersons
+    final creditors = scopedPersons
         .where((p) => p.netBalance < 0)
         .toList()
       ..sort((a, b) => b.netBalance.abs().compareTo(a.netBalance.abs()));
@@ -230,16 +367,18 @@ class SyncService {
       peopleToReceiveCount: debtors.length,
       peopleToPayCount: creditors.length,
       totalTransactionsCount: filtered.length,
-      categoryBreakdown: catList.isNotEmpty ? catList : (cachedStats?.categoryBreakdown ?? []),
-      topDebtors: topDebtors.isNotEmpty ? topDebtors : (cachedStats?.topDebtors ?? []),
-      topCreditors: topCreditors.isNotEmpty ? topCreditors : (cachedStats?.topCreditors ?? []),
-      monthlyTrends: trends.isNotEmpty ? trends : (cachedStats?.monthlyTrends ?? []),
+      categoryBreakdown: catList,
+      topDebtors: topDebtors,
+      topCreditors: topCreditors,
+      monthlyTrends: trends,
     );
 
-    cachedStats = newStats;
-    SharedPreferences.getInstance().then((prefs) {
-      prefs.setString(_kStatsKey, jsonEncode(newStats.toJson()));
-    }).catchError((_) {});
+    if (accountId == null || activeId == AccountService.activeAccountNotifier.value.id) {
+      cachedStats = newStats;
+      SharedPreferences.getInstance().then((prefs) {
+        prefs.setString(_kStatsKey, jsonEncode(newStats.toJson()));
+      }).catchError((_) {});
+    }
 
     return newStats;
   }
@@ -316,13 +455,17 @@ class SyncService {
 
       dataVersion.value++;
 
-      // 5. Listen for reconnect to auto-flush offline queues
-      ConnectivityService().isOnline.addListener(() async {
-        if (ConnectivityService().isOnline.value) {
-          await syncPending();
-          await syncAll();
-        }
-      });
+      // 5. Listen for reconnect to auto-flush offline queues (register once)
+      if (!_connectivityListenerAdded) {
+        _connectivityListenerAdded = true;
+        ConnectivityService().isOnline.addListener(() async {
+          if (ConnectivityService().isOnline.value) {
+            await AuthService.ensureSessionRefreshed();
+            await syncPending();
+            await syncAll();
+          }
+        });
+      }
 
       // 6. Background initial flush if online
       if (ConnectivityService().isOnline.value) {
@@ -335,21 +478,23 @@ class SyncService {
 
   /// Trigger global sync across Dashboard stats, Contacts, and Transactions
   static Future<void> syncAll({bool forceFull = false}) async {
+    if (!ConnectivityService().isOnline.value) {
+      recalculateStatsLocally();
+      dataVersion.value++;
+      return;
+    }
     if (isSyncing.value) return;
     isSyncing.value = true;
 
-    // Check internet connectivity
-    ConnectivityService.checkNow();
-
     try {
-      // 1. Flush any pending offline transactions first
+      // 1. Flush any pending offline changes first
       await syncPending();
 
+      await AccountService.syncAccounts();
       await Future.wait([
-        AccountService.syncAccounts(),
-        syncStats(),
+        syncTransactions(limit: 5000, offset: 0, replaceCache: forceFull),
         syncPersons(),
-        syncTransactions(limit: 100, offset: 0, replaceCache: forceFull),
+        syncStats(),
       ]);
 
       final now = DateTime.now();
@@ -365,36 +510,37 @@ class SyncService {
     }
   }
 
-  /// Sync Dashboard Stats
+  /// Sync Dashboard Stats (Direct Supabase First + Offline Local Fallback)
   static Future<DashboardStats?> syncStats() async {
-    try {
-      final stats = await ApiService.getDashboardStats();
-      cachedStats = stats;
-
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_kStatsKey, jsonEncode(stats.toJson()));
-      return stats;
-    } catch (e) {
-      debugPrint('Sync stats notice, fallback to direct Supabase: $e');
-      return await fetchStatsDirectly();
+    if (!ConnectivityService().isOnline.value) {
+      return recalculateStatsLocally();
     }
+    return await fetchStatsDirectly();
   }
 
   /// Direct Supabase fetch for dashboard stats (calculates accurately across all records in Supabase)
-  static Future<DashboardStats> fetchStatsDirectly({String? accountId}) async {
-    final uid = AuthService.currentUserId;
+  static Future<DashboardStats> fetchStatsDirectly({String? accountId, String? userId}) async {
+    final uid = userId ?? AuthService.currentUserId;
     final activeId = accountId ?? AccountService.activeAccountNotifier.value.id;
+    final isCurrentActiveBook = activeId == AccountService.activeAccountNotifier.value.id;
+
+    if (!ConnectivityService().isOnline.value) {
+      return recalculateStatsLocally(accountId: activeId);
+    }
 
     try {
-      if (cachedPersons.isEmpty) {
-        await fetchPersonsDirectly();
+      final scopedPersons = await fetchPersonsDirectly(accountId: activeId, userId: uid);
+      if (isCurrentActiveBook) {
+        cachedPersons = scopedPersons;
       }
 
       var query = _client.from('transactions').select('type, amount, account_id, transaction_date, categories(id, name, color)');
       if (uid != null) {
         query = query.eq('user_id', uid);
       }
-      if (activeId.isNotEmpty && activeId != 'all') {
+      if (activeId == 'main') {
+        query = query.or('account_id.eq.main,account_id.is.null');
+      } else if (activeId.isNotEmpty && activeId != 'all') {
         query = query.eq('account_id', activeId);
       }
 
@@ -483,7 +629,7 @@ class SyncService {
           );
         }).toList();
 
-        final debtors = cachedPersons
+        final debtors = scopedPersons
             .where((p) => p.netBalance > 0)
             .toList()
           ..sort((a, b) => b.netBalance.compareTo(a.netBalance));
@@ -496,7 +642,7 @@ class SyncService {
           status: 'OWES_YOU',
         )).toList();
 
-        final creditors = cachedPersons
+        final creditors = scopedPersons
             .where((p) => p.netBalance < 0)
             .toList()
           ..sort((a, b) => b.netBalance.abs().compareTo(a.netBalance.abs()));
@@ -528,15 +674,17 @@ class SyncService {
           peopleToReceiveCount: debtors.length,
           peopleToPayCount: creditors.length,
           totalTransactionsCount: rows.length,
-          categoryBreakdown: catList.isNotEmpty ? catList : (cachedStats?.categoryBreakdown ?? []),
-          topDebtors: topDebtors.isNotEmpty ? topDebtors : (cachedStats?.topDebtors ?? []),
-          topCreditors: topCreditors.isNotEmpty ? topCreditors : (cachedStats?.topCreditors ?? []),
-          monthlyTrends: trends.isNotEmpty ? trends : (cachedStats?.monthlyTrends ?? []),
+          categoryBreakdown: catList,
+          topDebtors: topDebtors,
+          topCreditors: topCreditors,
+          monthlyTrends: trends,
         );
 
-        cachedStats = freshStats;
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString(_kStatsKey, jsonEncode(freshStats.toJson()));
+        if (isCurrentActiveBook) {
+          cachedStats = freshStats;
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString(_kStatsKey, jsonEncode(freshStats.toJson()));
+        }
         return freshStats;
       }
     } catch (e) {
@@ -544,38 +692,46 @@ class SyncService {
     }
 
     final fallback = recalculateStatsLocally(accountId: activeId);
-    cachedStats = fallback;
+    if (isCurrentActiveBook) {
+      cachedStats = fallback;
+    }
     return fallback;
   }
 
-  /// Sync Contacts / Persons
+  /// Sync Contacts / Persons (Direct Supabase First + Active Book Isolated + Offline Fallback)
   static Future<List<Person>> syncPersons({String? status}) async {
+    final activeId = AccountService.activeAccountNotifier.value.id;
+    if (!ConnectivityService().isOnline.value) {
+      final local = getFilteredCachedPersons(status: status, accountId: activeId);
+      if (status == null) {
+        cachedPersons = local;
+      }
+      return local;
+    }
+
     try {
-      final list = await ApiService.getPersons(status: status);
-      cachedPersons = list;
+      final fullList = await fetchPersonsDirectly(accountId: activeId);
+      cachedPersons = fullList;
 
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_kPersonsKey, jsonEncode(list.map((e) => e.toJson()).toList()));
-      return list;
-    } catch (e) {
-      debugPrint('Sync persons notice: $e');
-      try {
-        final list = await fetchPersonsDirectly(status: status);
-        cachedPersons = list;
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString(_kPersonsKey, jsonEncode(list.map((e) => e.toJson()).toList()));
-        return list;
-      } catch (subErr) {
-        debugPrint('Direct Supabase persons fetch error: $subErr');
-        return cachedPersons;
+      await prefs.setString(_kPersonsKey, jsonEncode(fullList.map((e) => e.toJson()).toList()));
+      if (status != null && status.isNotEmpty) {
+        return fullList.where((p) => p.status == status.toUpperCase()).toList();
       }
+      return fullList;
+    } catch (e) {
+      debugPrint('Direct Supabase persons fetch error: $e');
+      return getFilteredCachedPersons(status: status, accountId: activeId);
     }
   }
 
-  /// Direct Supabase fetch for persons with real-time Len-Den balance calculation
-  static Future<List<Person>> fetchPersonsDirectly({String? status, String? userId}) async {
+  /// Direct Supabase fetch for persons with real-time Len-Den balance calculation (Account Book Isolated + Excludes Settled Entries)
+  static Future<List<Person>> fetchPersonsDirectly({String? status, String? userId, String? accountId}) async {
     final uid = userId ?? AuthService.currentUserId;
-    if (uid == null) return cachedPersons;
+    final activeId = accountId ?? AccountService.activeAccountNotifier.value.id;
+    if (uid == null || !ConnectivityService().isOnline.value) {
+      return getFilteredCachedPersons(status: status, accountId: activeId);
+    }
 
     try {
       final personsData = await _client
@@ -586,12 +742,19 @@ class SyncService {
 
       final List<dynamic> pRows = personsData as List<dynamic>;
 
-      final txData = await _client
+      var txQuery = _client
           .from('transactions')
-          .select('id, person_id, type, amount, is_settled')
+          .select('id, person_id, type, amount, is_settled, account_id')
           .eq('user_id', uid)
           .inFilter('type', ['GIVEN', 'TAKEN']);
 
+      if (activeId == 'main') {
+        txQuery = txQuery.or('account_id.eq.main,account_id.is.null');
+      } else if (activeId.isNotEmpty && activeId != 'all') {
+        txQuery = txQuery.eq('account_id', activeId);
+      }
+
+      final txData = await txQuery;
       final List<dynamic> tRows = txData as List<dynamic>;
 
       final Map<String, Map<String, dynamic>> stats = {};
@@ -602,9 +765,10 @@ class SyncService {
       for (final t in tRows) {
         final pid = t['person_id']?.toString();
         if (pid == null || !stats.containsKey(pid)) continue;
+        stats[pid]!['count'] = (stats[pid]!['count'] as int) + 1;
+        if (t['is_settled'] == true) continue;
         final amt = (t['amount'] as num?)?.toDouble() ?? 0.0;
         final type = (t['type'] as String?)?.toUpperCase() ?? '';
-        stats[pid]!['count'] = (stats[pid]!['count'] as int) + 1;
         if (type == 'GIVEN') {
           stats[pid]!['given'] = (stats[pid]!['given'] as double) + amt;
         } else if (type == 'TAKEN') {
@@ -616,6 +780,10 @@ class SyncService {
       for (final p in pRows) {
         final pid = p['id'].toString();
         final s = stats[pid] ?? {'given': 0.0, 'taken': 0.0, 'count': 0};
+        final txCount = s['count'] as int;
+        // Keep books strictly isolated: when viewing a specific book, only include contacts with transactions in this book
+        if (activeId != 'all' && txCount == 0) continue;
+
         final given = s['given'] as double;
         final taken = s['taken'] as double;
         final net = double.parse((given - taken).toStringAsFixed(2));
@@ -645,7 +813,7 @@ class SyncService {
             totalTaken: taken,
             netBalance: net,
             status: pStatus,
-            transactionCount: s['count'] as int,
+            transactionCount: txCount,
           );
         } else {
           final existing = dedupedResult[normKey]!;
@@ -665,7 +833,7 @@ class SyncService {
             totalTaken: mergedTaken,
             netBalance: mergedNet,
             status: mergedStatus,
-            transactionCount: existing.transactionCount + (s['count'] as int),
+            transactionCount: existing.transactionCount + txCount,
           );
         }
       }
@@ -673,7 +841,7 @@ class SyncService {
       return dedupedResult.values.toList();
     } catch (e) {
       debugPrint('fetchPersonsDirectly error: $e');
-      return cachedPersons;
+      return getFilteredCachedPersons(status: status, accountId: activeId);
     }
   }
 
@@ -682,8 +850,13 @@ class SyncService {
     int limit = 5000,
     int offset = 0,
     String? accountId,
+    String? personId,
+    String? type,
+    String? startDate,
+    String? endDate,
+    String? userId,
   }) async {
-    final uid = AuthService.currentUserId;
+    final uid = userId ?? AuthService.currentUserId;
     final activeBook = AccountService.activeAccountNotifier.value;
     final aid = accountId ?? activeBook.id;
 
@@ -694,8 +867,22 @@ class SyncService {
       if (uid != null) {
         query = query.eq('user_id', uid);
       }
-      if (aid.isNotEmpty && aid != 'all') {
+      if (aid == 'main') {
+        query = query.or('account_id.eq.main,account_id.is.null');
+      } else if (aid.isNotEmpty && aid != 'all') {
         query = query.eq('account_id', aid);
+      }
+      if (personId != null && personId.isNotEmpty) {
+        query = query.eq('person_id', personId);
+      }
+      if (type != null && type.isNotEmpty) {
+        query = query.eq('type', type.toUpperCase());
+      }
+      if (startDate != null && startDate.isNotEmpty) {
+        query = query.gte('transaction_date', startDate);
+      }
+      if (endDate != null && endDate.isNotEmpty) {
+        query = query.lte('transaction_date', endDate);
       }
 
       final data = await query
@@ -722,60 +909,105 @@ class SyncService {
       }).toList();
     } catch (e) {
       debugPrint('fetchTransactionsDirectly error: $e');
-      return [];
+      rethrow;
     }
   }
 
-  /// Incremental / Paged sync for transactions with 100% deterministic UUID deduplication
+  /// Incremental / Paged sync for transactions with Book-Scoped Isolation & Pending Queue Protection
   static Future<List<TransactionItem>> syncTransactions({
     int limit = 5000,
     int offset = 0,
     bool replaceCache = false,
   }) async {
-    List<TransactionItem> remoteList = [];
-    try {
-      remoteList = await ApiService.getTransactions(limit: limit, offset: offset);
-    } catch (e) {
-      debugPrint('Sync transactions API notice, attempting direct Supabase: $e');
-      try {
-        remoteList = await fetchTransactionsDirectly(limit: limit, offset: offset);
-      } catch (subErr) {
-        debugPrint('Direct Supabase transactions error: $subErr');
-      }
+    final aid = AccountService.activeAccountNotifier.value.id;
+
+    if (!ConnectivityService().isOnline.value) {
+      return getFilteredCachedTransactions(accountId: aid);
     }
 
-    if (remoteList.isNotEmpty) {
-      if (replaceCache) {
-        // Explicit full reset only
-        final List<TransactionItem> list = List.from(remoteList);
-        _sortTransactions(list);
-        cachedTransactions = list;
-      } else {
-        // Deterministic ID-based Upsert / Merge
-        final Map<String, TransactionItem> map = {
-          for (final item in cachedTransactions) item.id: item
-        };
-        for (final item in remoteList) {
-          map[item.id] = item;
-        }
-        final merged = map.values.toList();
-        _sortTransactions(merged);
-        cachedTransactions = merged;
+    List<TransactionItem> remoteList;
+    try {
+      remoteList = await fetchTransactionsDirectly(
+        limit: limit,
+        offset: offset,
+        accountId: aid,
+      );
+    } catch (e) {
+      debugPrint('Direct Supabase transactions fetch error (keeping cache): $e');
+      return getFilteredCachedTransactions(accountId: aid);
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+
+      // Load pending local changes so offline edits/deletes/creates are NEVER overwritten or resurrected
+      final pendingDeletes = (prefs.getStringList(_kPendingTransactionDeletes) ?? []).toSet();
+      final Map<String, TransactionItem> pendingUpdatesById = {};
+      for (final s in prefs.getStringList(_kPendingTransactionUpdates) ?? []) {
+        try {
+          final u = TransactionItem.fromJson(jsonDecode(s) as Map<String, dynamic>);
+          if (u.id.isNotEmpty) pendingUpdatesById[u.id] = u;
+        } catch (_) {}
+      }
+      final List<TransactionItem> pendingCreates = [];
+      for (final s in prefs.getStringList(_kPendingTransactions) ?? []) {
+        try {
+          final c = TransactionItem.fromJson(jsonDecode(s) as Map<String, dynamic>);
+          if (c.id.isNotEmpty && !pendingDeletes.contains(c.id)) {
+            pendingCreates.add(pendingUpdatesById[c.id] ?? c);
+          }
+        } catch (_) {}
       }
 
-      // Persist to local cache
-      final prefs = await SharedPreferences.getInstance();
+      // Preserve other Account Books' offline caches untouched when syncing the active book
+      final List<TransactionItem> otherBooksTxs = (aid == 'all')
+          ? <TransactionItem>[]
+          : cachedTransactions.where((tx) => !_matchesAccount(tx.accountId, aid)).toList();
+
+      final bool isFullAccountFetch = offset == 0 && remoteList.length < limit;
+
+      final Map<String, TransactionItem> activeBookMap = {};
+      if (!isFullAccountFetch && !replaceCache) {
+        for (final tx in cachedTransactions) {
+          if (_matchesAccount(tx.accountId, aid) && !pendingDeletes.contains(tx.id)) {
+            activeBookMap[tx.id] = pendingUpdatesById[tx.id] ?? tx;
+          }
+        }
+      }
+
+      for (final item in remoteList) {
+        if (pendingDeletes.contains(item.id)) continue;
+        activeBookMap[item.id] = pendingUpdatesById[item.id] ?? item;
+      }
+
+      for (final localCreate in pendingCreates) {
+        if (_matchesAccount(localCreate.accountId, aid) && !pendingDeletes.contains(localCreate.id)) {
+          activeBookMap[localCreate.id] = localCreate;
+        }
+      }
+
+      final mergedAll = <TransactionItem>[
+        ...otherBooksTxs,
+        ...activeBookMap.values,
+      ];
+      _sortTransactions(mergedAll);
+      cachedTransactions = mergedAll;
+
       await prefs.setString(
         _kTransactionsKey,
         jsonEncode(cachedTransactions.map((e) => e.toJson()).toList()),
       );
-    }
 
-    dataVersion.value++;
-    return remoteList;
+      recalculateStatsLocally(accountId: aid);
+      dataVersion.value++;
+      return getFilteredCachedTransactions(accountId: aid);
+    } catch (e) {
+      debugPrint('Error reconciling synced transactions: $e');
+      return getFilteredCachedTransactions(accountId: aid);
+    }
   }
 
-  /// Find person by name or create in Supabase, returning their valid UUID (with strict deduplication)
+  /// Find person by name or create in Supabase, returning their valid UUID (with strict 0ms offline fallback)
   static Future<String> getOrCreatePersonId(String name, {String? userId}) async {
     final uid = userId ?? AuthService.currentUserId;
     final cleaned = name.trim().replaceAll(RegExp(r'\s+'), ' ');
@@ -790,95 +1022,142 @@ class SyncService {
       return localMatch.first.id;
     }
 
+    Future<String> createOfflinePerson() async {
+      final offlineId = generateUuidV4();
+      final p = Person(id: offlineId, name: cleaned);
+      cachedPersons.add(p);
+      await _queuePendingPerson(p);
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_kPersonsKey, jsonEncode(cachedPersons.map((e) => e.toJson()).toList()));
+      } catch (_) {}
+      return offlineId;
+    }
+
+    if (!ConnectivityService().isOnline.value) {
+      return createOfflinePerson();
+    }
+
     // 2. Check Supabase directly for this user (never create duplicates)
     try {
       var query = _client.from('persons').select('id, name');
       if (uid != null) {
         query = query.eq('user_id', uid);
       }
-      final existingRows = await query;
-      if (existingRows is List) {
-        for (final row in existingRows) {
-          final rName = (row['name'] as String?)?.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase() ?? '';
-          if (rName == normalized && row['id'] != null) {
-            final foundId = row['id'].toString();
-            if (!cachedPersons.any((p) => p.id == foundId)) {
-              cachedPersons.add(Person(id: foundId, name: row['name']?.toString() ?? cleaned));
-            }
-            return foundId;
+      final List<dynamic> existingRows = await query;
+      for (final row in existingRows) {
+        final rName = (row['name'] as String?)?.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase() ?? '';
+        if (rName == normalized && row['id'] != null) {
+          final foundId = row['id'].toString();
+          if (!cachedPersons.any((p) => p.id == foundId)) {
+            cachedPersons.add(Person(id: foundId, name: row['name']?.toString() ?? cleaned));
           }
+          return foundId;
         }
       }
 
       // 3. Create new person in Supabase only if truly unique
+      final newId = generateUuidV4();
       final newPerson = await _client.from('persons').insert({
+        'id': newId,
         'name': cleaned,
         if (uid != null) 'user_id': uid,
       }).select().single();
 
-      final newId = newPerson['id'].toString();
-      cachedPersons.add(Person(id: newId, name: cleaned));
+      final savedId = newPerson['id']?.toString() ?? newId;
+      cachedPersons.add(Person(id: savedId, name: cleaned));
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_kPersonsKey, jsonEncode(cachedPersons.map((e) => e.toJson()).toList()));
-      return newId;
+      return savedId;
     } catch (e) {
       debugPrint('getOrCreatePersonId notice: $e');
-      final offlineId = generateUuidV4();
-      final p = Person(id: offlineId, name: cleaned);
-      cachedPersons.add(p);
-      await _queuePendingPerson(p);
-      return offlineId;
+      return createOfflinePerson();
     }
   }
 
-  /// Find category by name or create in Supabase, returning its valid UUID (with strict fallback)
+  /// Find category by name or create in Supabase, returning its valid UUID (with strict offline & local cache fallback)
   static Future<String?> getOrCreateCategoryId(String? name, {String? type = 'EXPENSE', String? userId}) async {
     if (name == null || name.trim().isEmpty) return null;
     final cleaned = name.trim();
     final norm = cleaned.toLowerCase();
 
-    // 1. Check in defaultCategories
-    final match = ApiService.defaultCategories.firstWhere(
-      (c) => c.name.toLowerCase() == norm ||
-             c.name.toLowerCase().startsWith(norm) ||
-             norm.startsWith(c.name.toLowerCase()),
-      orElse: () => Category(id: '', name: '', type: ''),
-    );
-    if (match.id.isNotEmpty && _uuidRegex.hasMatch(match.id)) {
-      return match.id;
+    // 1. Check local cached categories & built-in defaults first
+    final cachedCats = await getCachedCategories();
+    for (final c in [...cachedCats, ...ApiService.defaultCategories]) {
+      final cNorm = c.name.trim().toLowerCase();
+      if ((cNorm == norm || cNorm.startsWith(norm) || norm.startsWith(cNorm)) &&
+          _uuidRegex.hasMatch(c.id)) {
+        return c.id;
+      }
     }
 
-    // 2. Query Supabase categories table
+    // 2. If offline, queue a local custom category with deterministic UUID
+    final uid = userId ?? AuthService.currentUserId;
+    if (!ConnectivityService().isOnline.value) {
+      final offlineCat = Category(
+        id: generateUuidV4(),
+        name: cleaned,
+        type: type ?? 'EXPENSE',
+        color: '#3B82F6',
+      );
+      await queuePendingCategory(offlineCat);
+      await upsertCategoryInLocalCache(offlineCat);
+      return offlineCat.id;
+    }
+
+    // 3. Query Supabase categories table (user-scoped or global)
     try {
-      final uid = userId ?? AuthService.currentUserId;
-      final dynamic rows = await _client
-          .from('categories')
-          .select('id, name')
-          .ilike('name', cleaned);
+      var query = _client.from('categories').select('id, name').ilike('name', cleaned);
+      if (uid != null) {
+        query = query.or('user_id.is.null,user_id.eq.$uid');
+      }
+      final dynamic rows = await query;
       if (rows is List && rows.isNotEmpty) {
         final id = rows.first['id']?.toString();
         if (id != null && _uuidRegex.hasMatch(id)) return id;
       }
 
-      // 3. Create category in Supabase
+      // 4. Create category in Supabase
+      final newCatId = generateUuidV4();
       final inserted = await _client.from('categories').insert({
+        'id': newCatId,
         'name': cleaned,
         'type': type ?? 'EXPENSE',
         'color': '#3B82F6',
         if (uid != null) 'user_id': uid,
       }).select().single();
       final newId = inserted['id']?.toString();
-      if (newId != null && _uuidRegex.hasMatch(newId)) return newId;
+      if (newId != null && _uuidRegex.hasMatch(newId)) {
+        await upsertCategoryInLocalCache(Category(
+          id: newId,
+          name: cleaned,
+          type: type ?? 'EXPENSE',
+          color: '#3B82F6',
+        ));
+        return newId;
+      }
     } catch (e) {
       debugPrint('getOrCreateCategoryId notice: $e');
+      final fallbackCat = Category(
+        id: generateUuidV4(),
+        name: cleaned,
+        type: type ?? 'EXPENSE',
+        color: '#3B82F6',
+      );
+      await queuePendingCategory(fallbackCat);
+      await upsertCategoryInLocalCache(fallbackCat);
+      return fallbackCat.id;
     }
     return null;
   }
 
-  /// Recalculates cachedPersons balances instantly in 0ms from cachedTransactions
-  static void recalculatePersonsLocally() {
+  static List<Person> _computePersonsFromTransactions({
+    String? accountId,
+    required List<Person> basePersons,
+  }) {
+    final activeId = accountId ?? AccountService.activeAccountNotifier.value.id;
     final Map<String, Map<String, dynamic>> map = {};
-    for (final p in cachedPersons) {
+    for (final p in basePersons) {
       map[p.id] = {
         'name': p.name,
         'phone': p.phone,
@@ -890,6 +1169,10 @@ class SyncService {
     }
 
     for (final t in cachedTransactions) {
+      if (!_matchesAccount(t.accountId, activeId)) continue;
+      final tUpper = t.type.toUpperCase();
+      if (tUpper != 'GIVEN' && tUpper != 'TAKEN') continue;
+
       final pid = t.personId;
       final pname = t.personName;
       if (pid == null && (pname == null || pname.isEmpty)) continue;
@@ -897,14 +1180,14 @@ class SyncService {
       String targetKey = pid ?? '';
       if (targetKey.isEmpty || !map.containsKey(targetKey)) {
         final match = map.entries.where(
-          (e) => (e.value['name'] as String).toLowerCase() == (pname ?? '').toLowerCase()
+          (e) => (e.value['name'] as String).trim().toLowerCase() == (pname ?? '').trim().toLowerCase(),
         );
         if (match.isNotEmpty) {
           targetKey = match.first.key;
         } else if (pname != null && pname.isNotEmpty) {
           targetKey = pid ?? generateUuidV4();
           map[targetKey] = {
-            'name': pname,
+            'name': pname.trim(),
             'phone': null,
             'notes': null,
             'given': 0.0,
@@ -915,12 +1198,12 @@ class SyncService {
       }
 
       if (targetKey.isNotEmpty && map.containsKey(targetKey)) {
-        final amt = t.amount;
-        final type = t.type.toUpperCase();
         map[targetKey]!['count'] = (map[targetKey]!['count'] as int) + 1;
-        if (type == 'GIVEN') {
+        if (t.isSettled) continue;
+        final amt = t.amount;
+        if (tUpper == 'GIVEN') {
           map[targetKey]!['given'] = (map[targetKey]!['given'] as double) + amt;
-        } else if (type == 'TAKEN') {
+        } else if (tUpper == 'TAKEN') {
           map[targetKey]!['taken'] = (map[targetKey]!['taken'] as double) + amt;
         }
       }
@@ -928,6 +1211,9 @@ class SyncService {
 
     final List<Person> updated = [];
     map.forEach((id, s) {
+      final count = s['count'] as int;
+      if (activeId != 'all' && count == 0) return;
+
       final given = s['given'] as double;
       final taken = s['taken'] as double;
       final net = double.parse((given - taken).toStringAsFixed(2));
@@ -946,14 +1232,28 @@ class SyncService {
         totalTaken: taken,
         netBalance: net,
         status: status,
-        transactionCount: s['count'] as int,
+        transactionCount: count,
       ));
     });
 
-    cachedPersons = updated;
-    SharedPreferences.getInstance().then((prefs) {
-      prefs.setString(_kPersonsKey, jsonEncode(cachedPersons.map((e) => e.toJson()).toList()));
-    });
+    updated.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return updated;
+  }
+
+  /// Recalculates cachedPersons balances instantly in 0ms from cachedTransactions
+  static void recalculatePersonsLocally({String? accountId}) {
+    final activeId = accountId ?? AccountService.activeAccountNotifier.value.id;
+    final updated = _computePersonsFromTransactions(
+      accountId: activeId,
+      basePersons: cachedPersons,
+    );
+
+    if (accountId == null || activeId == AccountService.activeAccountNotifier.value.id) {
+      cachedPersons = updated;
+      SharedPreferences.getInstance().then((prefs) {
+        prefs.setString(_kPersonsKey, jsonEncode(cachedPersons.map((e) => e.toJson()).toList()));
+      }).catchError((_) {});
+    }
   }
 
   /// Record a new transaction (Works 100% Offline with Auto-Sync & Deduplication)
@@ -1025,51 +1325,36 @@ class SyncService {
     // 1. Instantly save to local cache (0ms Cold UI response)
     onOptimisticTransactionCreated(localTx);
 
-    // 2. Push to Cloud or Queue Offline
+    // 2. Push directly to Supabase Cloud FIRST or queue offline
     if (ConnectivityService().isOnline.value) {
       try {
-        final serverTx = await ApiService.createTransaction(
-          id: txId,
-          type: type,
-          amount: amount,
-          paymentMode: paymentMode,
-          personName: personName,
-          personId: validPersonId,
-          categoryName: resolvedCatName,
-          categoryId: validCategoryId,
-          notes: notes,
-          dueDate: dueDate,
-          transactionDate: tDate,
-          accountId: aid,
-          accountName: aname,
-          userId: userId,
-        );
+        final txMap = <String, dynamic>{
+          'id': txId,
+          if (userId != null) 'user_id': userId,
+          'account_id': aid,
+          'account_name': aname,
+          'type': type,
+          'amount': amount,
+          'payment_mode': paymentMode,
+          'transaction_date': tDate,
+          'is_settled': false,
+          if (notes != null && notes.isNotEmpty) 'notes': notes,
+          if (dueDate != null && dueDate.isNotEmpty) 'due_date': dueDate,
+          if (validPersonId != null) 'person_id': validPersonId,
+          if (validCategoryId != null) 'category_id': validCategoryId,
+          'created_at': localTx.createdAt ?? DateTime.now().toIso8601String(),
+        };
+        final serverRow = await _client
+            .from('transactions')
+            .upsert(txMap)
+            .select('*, persons(name), categories(name, color)')
+            .single();
+        final serverTx = TransactionItem.fromJson(serverRow);
         onOptimisticTransactionUpdated(serverTx);
         return serverTx;
       } catch (e) {
-        debugPrint('Direct API transaction insert failed, attempting Supabase direct / offline queue: $e');
-        try {
-          final txMap = <String, dynamic>{
-            'id': txId,
-            if (userId != null) 'user_id': userId,
-            'account_id': aid,
-            'account_name': aname,
-            'type': type,
-            'amount': amount,
-            'payment_mode': paymentMode,
-            'transaction_date': tDate,
-            'is_settled': false,
-            if (notes != null && notes.isNotEmpty) 'notes': notes,
-            if (dueDate != null && dueDate.isNotEmpty) 'due_date': dueDate,
-            if (validPersonId != null) 'person_id': validPersonId,
-            if (validCategoryId != null) 'category_id': validCategoryId,
-            'created_at': DateTime.now().toIso8601String(),
-          };
-          await _client.from('transactions').upsert(txMap);
-        } catch (subErr) {
-          debugPrint('Supabase direct insert also failed, queuing offline: $subErr');
-          await _queuePendingTransaction(localTx);
-        }
+        debugPrint('Supabase direct transaction insert failed, queuing offline: $e');
+        await _queuePendingTransaction(localTx);
       }
     } else {
       await _queuePendingTransaction(localTx);
@@ -1099,13 +1384,20 @@ class SyncService {
     String? accountId,
     String? accountName,
   }) async {
-    String? validCatId = (categoryId != null && _uuidRegex.hasMatch(categoryId)) ? categoryId : null;
-    if (validCatId == null && categoryName != null && categoryName.trim().isNotEmpty) {
-      validCatId = await getOrCreateCategoryId(categoryName, type: type);
+    final userId = AuthService.currentUserId;
+    String? validPersonId = (!clearPerson && personId != null && _uuidRegex.hasMatch(personId)) ? personId : null;
+    if (!clearPerson && validPersonId == null && personName != null && personName.trim().isNotEmpty) {
+      validPersonId = await getOrCreatePersonId(personName, userId: userId);
     }
 
-    // 1. Optimistic memory & local cache update
+    String? validCatId = (!clearCategory && categoryId != null && _uuidRegex.hasMatch(categoryId)) ? categoryId : null;
+    if (!clearCategory && validCatId == null && categoryName != null && categoryName.trim().isNotEmpty) {
+      validCatId = await getOrCreateCategoryId(categoryName, type: type, userId: userId);
+    }
+
+    // 1. Optimistic memory & local cache update (with explicit null clearing!)
     final existingIdx = cachedTransactions.indexWhere((t) => t.id == id);
+    final bool hasFullSnapshot = existingIdx != -1;
     TransactionItem updatedTx;
     if (existingIdx != -1) {
       final old = cachedTransactions[existingIdx];
@@ -1113,16 +1405,20 @@ class SyncService {
         type: type,
         amount: amount,
         paymentMode: paymentMode,
-        notes: clearNotes ? null : (notes ?? old.notes),
-        transactionDate: transactionDate ?? old.transactionDate,
-        dueDate: clearDueDate ? null : (dueDate ?? old.dueDate),
-        isSettled: isSettled ?? old.isSettled,
-        personId: clearPerson ? null : (personId ?? old.personId),
+        notes: notes,
+        clearNotes: clearNotes,
+        transactionDate: transactionDate,
+        dueDate: dueDate,
+        clearDueDate: clearDueDate,
+        isSettled: isSettled,
+        personId: clearPerson ? null : (validPersonId ?? old.personId),
         personName: clearPerson ? null : (personName ?? old.personName),
+        clearPerson: clearPerson,
         categoryId: clearCategory ? null : (validCatId ?? old.categoryId),
         categoryName: clearCategory ? null : (categoryName ?? old.categoryName),
-        accountId: accountId ?? old.accountId,
-        accountName: accountName ?? old.accountName,
+        clearCategory: clearCategory,
+        accountId: accountId,
+        accountName: accountName,
       );
       onOptimisticTransactionUpdated(updatedTx);
     } else {
@@ -1131,70 +1427,72 @@ class SyncService {
         type: type ?? 'EXPENSE',
         amount: amount ?? 0.0,
         paymentMode: paymentMode ?? 'CASH',
-        notes: notes,
+        notes: clearNotes ? null : notes,
         transactionDate: transactionDate,
-        dueDate: dueDate,
+        dueDate: clearDueDate ? null : dueDate,
         isSettled: isSettled ?? false,
-        personId: personId,
-        personName: personName,
-        categoryId: validCatId,
-        categoryName: categoryName,
-        accountId: accountId ?? 'main',
-        accountName: accountName ?? 'Main Account',
+        personId: clearPerson ? null : validPersonId,
+        personName: clearPerson ? null : personName,
+        categoryId: clearCategory ? null : validCatId,
+        categoryName: clearCategory ? null : categoryName,
+        accountId: accountId ?? AccountService.activeAccountNotifier.value.id,
+        accountName: accountName ?? AccountService.activeAccountNotifier.value.name,
       );
       onOptimisticTransactionCreated(updatedTx);
     }
 
-    // 2. Cloud update or queue offline
+    final Map<String, dynamic> updateFields = {
+      if (type != null) 'type': type,
+      if (amount != null) 'amount': amount,
+      if (paymentMode != null) 'payment_mode': paymentMode,
+      if (transactionDate != null) 'transaction_date': transactionDate,
+      if (notes != null) 'notes': notes,
+      if (clearNotes) 'notes': null,
+      if (dueDate != null) 'due_date': dueDate,
+      if (clearDueDate) 'due_date': null,
+      if (isSettled != null) 'is_settled': isSettled,
+      if (validPersonId != null) 'person_id': validPersonId,
+      if (clearPerson) 'person_id': null,
+      if (validCatId != null) 'category_id': validCatId,
+      if (clearCategory) 'category_id': null,
+      if (accountId != null) 'account_id': accountId,
+      if (accountName != null) 'account_name': accountName,
+    };
+
+    // 2. Direct Supabase update FIRST or queue offline
     if (ConnectivityService().isOnline.value) {
       try {
-        final serverUpdated = await ApiService.updateTransaction(
-          id: id,
-          type: type,
-          amount: amount,
-          paymentMode: paymentMode,
-          notes: notes,
-          clearNotes: clearNotes,
-          transactionDate: transactionDate,
-          dueDate: dueDate,
-          clearDueDate: clearDueDate,
-          isSettled: isSettled,
-          personId: personId,
-          personName: personName,
-          clearPerson: clearPerson,
-          categoryId: validCatId,
-          categoryName: categoryName,
-          clearCategory: clearCategory,
-          accountId: accountId,
-          accountName: accountName,
-        );
-        onOptimisticTransactionUpdated(serverUpdated);
-        return serverUpdated;
-      } catch (e) {
-        try {
-          final Map<String, dynamic> updateFields = {
-            if (type != null) 'type': type,
-            if (amount != null) 'amount': amount,
-            if (paymentMode != null) 'payment_mode': paymentMode,
-            if (transactionDate != null) 'transaction_date': transactionDate,
-            if (notes != null) 'notes': notes,
-            if (clearNotes) 'notes': null,
-            if (dueDate != null) 'due_date': dueDate,
-            if (clearDueDate) 'due_date': null,
-            if (isSettled != null) 'is_settled': isSettled,
-            if (personId != null) 'person_id': personId,
-            if (clearPerson) 'person_id': null,
-            if (validCatId != null) 'category_id': validCatId,
-            if (clearCategory) 'category_id': null,
-            if (accountId != null) 'account_id': accountId,
-          };
-          await _client.from('transactions').update(updateFields).eq('id', id);
-        } catch (_) {
-          await _queuePendingUpdate(updatedTx);
+        final res = await _client
+            .from('transactions')
+            .update(updateFields)
+            .eq('id', id)
+            .select('*, persons(name), categories(name, color)')
+            .maybeSingle();
+        if (res != null) {
+          final serverUpdated = TransactionItem.fromJson(res);
+          onOptimisticTransactionUpdated(serverUpdated);
+          return serverUpdated;
         }
+      } catch (e) {
+        debugPrint('Direct Supabase updateTransactionItem failed, queuing offline: $e');
       }
+      await _queuePendingUpdate(
+        updatedTx,
+        partialFields: hasFullSnapshot ? null : updateFields,
+        clearNotes: clearNotes,
+        clearDueDate: clearDueDate,
+        clearPerson: clearPerson,
+        clearCategory: clearCategory,
+      );
     } else {
-      await _queuePendingUpdate(updatedTx);
+      await _queuePendingUpdate(
+        updatedTx,
+        partialFields: hasFullSnapshot ? null : updateFields,
+        clearNotes: clearNotes,
+        clearDueDate: clearDueDate,
+        clearPerson: clearPerson,
+        clearCategory: clearCategory,
+      );
     }
 
     return updatedTx;
@@ -1205,21 +1503,51 @@ class SyncService {
     // 1. Instantly remove from local memory & persistent storage in 0ms
     onOptimisticTransactionDeleted(id);
 
-    // 2. Perform direct Supabase deletion FIRST and await it so it is gone from DB before any refresh
-    if (ConnectivityService().isOnline.value) {
-      try {
-        await _client.from('transactions').delete().eq('id', id);
-        ApiService.deleteTransaction(id).catchError((_) {});
-      } catch (e) {
-        debugPrint('Direct Supabase delete notice: $e');
-        await _queuePendingDelete(id);
+    // 2. Clean out any un-synced offline creates/updates for this ID
+    bool wasUnsyncedLocalOnly = false;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final pendingCreates = prefs.getStringList(_kPendingTransactions) ?? [];
+      final beforeLen = pendingCreates.length;
+      pendingCreates.removeWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == id;
+        } catch (_) {
+          return false;
+        }
+      });
+      if (pendingCreates.length < beforeLen) {
+        wasUnsyncedLocalOnly = true;
+        await prefs.setStringList(_kPendingTransactions, pendingCreates);
       }
 
-      // 3. Now that DB has deleted the row, sync fresh stats and persons
+      final pendingUpdates = prefs.getStringList(_kPendingTransactionUpdates) ?? [];
+      pendingUpdates.removeWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == id;
+        } catch (_) {
+          return false;
+        }
+      });
+      await prefs.setStringList(_kPendingTransactionUpdates, pendingUpdates);
+      await updatePendingCount();
+    } catch (_) {}
+
+    // 3. Perform direct Supabase deletion if online (or queue offline if existed in cloud)
+    if (ConnectivityService().isOnline.value) {
+      if (!wasUnsyncedLocalOnly) {
+        try {
+          await _client.from('transactions').delete().eq('id', id);
+        } catch (e) {
+          debugPrint('Direct Supabase delete notice: $e');
+          await _queuePendingDelete(id);
+        }
+      }
+
       try {
-        await Future.wait([fetchStatsDirectly(), fetchPersonsDirectly()]);
+        await Future.wait([fetchStatsDirectly(), syncPersons()]);
       } catch (_) {}
-    } else {
+    } else if (!wasUnsyncedLocalOnly) {
       await _queuePendingDelete(id);
     }
 
@@ -1234,17 +1562,75 @@ class SyncService {
     try {
       final prefs = await SharedPreferences.getInstance();
       final list = prefs.getStringList(_kPendingTransactions) ?? [];
+      list.removeWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == tx.id;
+        } catch (_) {
+          return false;
+        }
+      });
       list.add(jsonEncode(tx.toJson()));
       await prefs.setStringList(_kPendingTransactions, list);
       await updatePendingCount();
     } catch (_) {}
   }
 
-  static Future<void> _queuePendingUpdate(TransactionItem tx) async {
+  static Future<void> _queuePendingUpdate(
+    TransactionItem tx, {
+    Map<String, dynamic>? partialFields,
+    bool clearNotes = false,
+    bool clearDueDate = false,
+    bool clearPerson = false,
+    bool clearCategory = false,
+  }) async {
     try {
       final prefs = await SharedPreferences.getInstance();
+
+      // If this transaction is still waiting in _kPendingTransactions, merge update directly into it!
+      final pendingCreates = prefs.getStringList(_kPendingTransactions) ?? [];
+      final createIdx = pendingCreates.indexWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == tx.id;
+        } catch (_) {
+          return false;
+        }
+      });
+      if (createIdx != -1) {
+        pendingCreates[createIdx] = jsonEncode(tx.toJson());
+        await prefs.setStringList(_kPendingTransactions, pendingCreates);
+        await updatePendingCount();
+        return;
+      }
+
       final list = prefs.getStringList(_kPendingTransactionUpdates) ?? [];
-      list.add(jsonEncode(tx.toJson()));
+      bool prevClearNotes = false;
+      bool prevClearDue = false;
+      bool prevClearPerson = false;
+      bool prevClearCat = false;
+
+      list.removeWhere((s) {
+        try {
+          final m = jsonDecode(s) as Map<String, dynamic>;
+          if ((m['id']?.toString() ?? '') == tx.id) {
+            prevClearNotes = m['_clear_notes'] == true;
+            prevClearDue = m['_clear_due_date'] == true;
+            prevClearPerson = m['_clear_person'] == true;
+            prevClearCat = m['_clear_category'] == true;
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      });
+
+      final entryMap = <String, dynamic>{
+        ...tx.toJson(),
+        if (partialFields != null) '_partial_fields': partialFields,
+        if (clearNotes || (prevClearNotes && tx.notes == null)) '_clear_notes': true,
+        if (clearDueDate || (prevClearDue && tx.dueDate == null)) '_clear_due_date': true,
+        if (clearPerson || (prevClearPerson && tx.personId == null && (tx.personName == null || tx.personName!.isEmpty))) '_clear_person': true,
+        if (clearCategory || (prevClearCat && tx.categoryId == null && (tx.categoryName == null || tx.categoryName!.isEmpty))) '_clear_category': true,
+      };
+      list.add(jsonEncode(entryMap));
       await prefs.setStringList(_kPendingTransactionUpdates, list);
       await updatePendingCount();
     } catch (_) {}
@@ -1254,9 +1640,11 @@ class SyncService {
     try {
       final prefs = await SharedPreferences.getInstance();
       final list = prefs.getStringList(_kPendingTransactionDeletes) ?? [];
-      list.add(id);
-      await prefs.setStringList(_kPendingTransactionDeletes, list);
-      await updatePendingCount();
+      if (!list.contains(id)) {
+        list.add(id);
+        await prefs.setStringList(_kPendingTransactionDeletes, list);
+        await updatePendingCount();
+      }
     } catch (_) {}
   }
 
@@ -1264,34 +1652,147 @@ class SyncService {
   static Future<void> queuePendingCategory(Category category) async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      final deletes = prefs.getStringList(_kPendingCategoryDeletes) ?? [];
+      if (deletes.remove(category.id)) {
+        await prefs.setStringList(_kPendingCategoryDeletes, deletes);
+      }
+
       final list = prefs.getStringList(_kPendingCategories) ?? [];
+      list.removeWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == category.id;
+        } catch (_) {
+          return false;
+        }
+      });
       list.add(jsonEncode(category.toJson()));
       await prefs.setStringList(_kPendingCategories, list);
       await updatePendingCount();
     } catch (_) {}
   }
 
+  /// Queue a category rename/color update when offline
+  static Future<void> queuePendingCategoryUpdate(Category category) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final pendingCreates = prefs.getStringList(_kPendingCategories) ?? [];
+      final createIdx = pendingCreates.indexWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == category.id;
+        } catch (_) {
+          return false;
+        }
+      });
+      if (createIdx != -1) {
+        pendingCreates[createIdx] = jsonEncode(category.toJson());
+        await prefs.setStringList(_kPendingCategories, pendingCreates);
+        await updatePendingCount();
+        return;
+      }
+
+      final list = prefs.getStringList(_kPendingCategoryUpdates) ?? [];
+      list.removeWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == category.id;
+        } catch (_) {
+          return false;
+        }
+      });
+      list.add(jsonEncode(category.toJson()));
+      await prefs.setStringList(_kPendingCategoryUpdates, list);
+      await updatePendingCount();
+    } catch (_) {}
+  }
+
+  /// Queue a category deletion when offline
+  static Future<void> queuePendingCategoryDelete(String id) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      bool wasUnsyncedOnly = false;
+      final creates = prefs.getStringList(_kPendingCategories) ?? [];
+      final beforeLen = creates.length;
+      creates.removeWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == id;
+        } catch (_) {
+          return false;
+        }
+      });
+      if (creates.length < beforeLen) {
+        wasUnsyncedOnly = true;
+        await prefs.setStringList(_kPendingCategories, creates);
+      }
+
+      final updates = prefs.getStringList(_kPendingCategoryUpdates) ?? [];
+      updates.removeWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == id;
+        } catch (_) {
+          return false;
+        }
+      });
+      await prefs.setStringList(_kPendingCategoryUpdates, updates);
+
+      if (!wasUnsyncedOnly) {
+        final deletes = prefs.getStringList(_kPendingCategoryDeletes) ?? [];
+        if (!deletes.contains(id)) {
+          deletes.add(id);
+          await prefs.setStringList(_kPendingCategoryDeletes, deletes);
+        }
+      }
+      await updatePendingCount();
+    } catch (_) {}
+  }
+
   /// Queue a user-created person when offline
+  static Future<void> queuePendingPerson(Person person) async {
+    await _queuePendingPerson(person);
+  }
+
   static Future<void> _queuePendingPerson(Person person) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final list = prefs.getStringList(_kPendingPersons) ?? [];
+      list.removeWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == person.id;
+        } catch (_) {
+          return false;
+        }
+      });
       list.add(jsonEncode(person.toJson()));
       await prefs.setStringList(_kPendingPersons, list);
       await updatePendingCount();
     } catch (_) {}
   }
 
-  /// Flush pending offline changes to Supabase when internet connectivity is re-established
-  static Future<int> syncPending() async {
+  /// Flush only pending category queues (used before getCategories)
+  static Future<int> syncPendingCategoriesOnly() async {
     if (!ConnectivityService().isOnline.value) return 0;
-    int flushedCount = 0;
-
+    int flushed = 0;
     try {
       final prefs = await SharedPreferences.getInstance();
       final currentUid = AuthService.currentUserId;
 
-      // 0. Flush pending custom categories
+      // 0a. Flush pending category deletes first
+      final pendingCatDeletes = prefs.getStringList(_kPendingCategoryDeletes) ?? [];
+      if (pendingCatDeletes.isNotEmpty) {
+        final remaining = <String>[];
+        for (final id in pendingCatDeletes) {
+          try {
+            await _client.from('categories').delete().eq('id', id);
+            flushed++;
+          } catch (e) {
+            final msg = e.toString().toLowerCase();
+            if (!(msg.contains('23503') || msg.contains('foreign key'))) {
+              remaining.add(id);
+            }
+          }
+        }
+        await prefs.setStringList(_kPendingCategoryDeletes, remaining);
+      }
+
+      // 0b. Flush pending custom categories
       final pendingCategories = prefs.getStringList(_kPendingCategories) ?? [];
       if (pendingCategories.isNotEmpty) {
         final List<String> remaining = [];
@@ -1307,7 +1808,7 @@ class SyncService {
               'color': cat.color,
               'created_at': DateTime.now().toIso8601String(),
             });
-            flushedCount++;
+            flushed++;
           } catch (e) {
             remaining.add(itemStr);
           }
@@ -1315,7 +1816,51 @@ class SyncService {
         await prefs.setStringList(_kPendingCategories, remaining);
       }
 
-      // 0b. Flush pending persons
+      // 0c. Flush pending category updates
+      final pendingCatUpdates = prefs.getStringList(_kPendingCategoryUpdates) ?? [];
+      if (pendingCatUpdates.isNotEmpty) {
+        final remaining = <String>[];
+        for (final itemStr in pendingCatUpdates) {
+          try {
+            final cat = Category.fromJson(jsonDecode(itemStr) as Map<String, dynamic>);
+            await _client.from('categories').update({
+              'name': cat.name,
+              'type': cat.type,
+              'color': cat.color,
+            }).eq('id', cat.id);
+            flushed++;
+          } catch (e) {
+            remaining.add(itemStr);
+          }
+        }
+        await prefs.setStringList(_kPendingCategoryUpdates, remaining);
+      }
+    } catch (_) {}
+    return flushed;
+  }
+
+  /// Flush pending offline changes to Supabase when internet connectivity is re-established (concurrency-safe)
+  static Future<int> syncPending() {
+    if (!ConnectivityService().isOnline.value) return Future.value(0);
+    if (_syncPendingFuture != null) return _syncPendingFuture!;
+    _syncPendingFuture = _performSyncPending().whenComplete(() {
+      _syncPendingFuture = null;
+    });
+    return _syncPendingFuture!;
+  }
+
+  static Future<int> _performSyncPending() async {
+    if (!ConnectivityService().isOnline.value) return 0;
+    int flushedCount = 0;
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final currentUid = AuthService.currentUserId;
+
+      // 0. Flush pending categories (deletes, creates, updates)
+      flushedCount += await syncPendingCategoriesOnly();
+
+      // 0d. Flush pending persons
       final pendingPersons = prefs.getStringList(_kPendingPersons) ?? [];
       if (pendingPersons.isNotEmpty) {
         final List<String> remaining = [];
@@ -1339,7 +1884,7 @@ class SyncService {
         await prefs.setStringList(_kPendingPersons, remaining);
       }
 
-      // 1. Flush pending creates
+      // 1. Flush pending creates (Direct Supabase FIRST)
       final pendingCreates = prefs.getStringList(_kPendingTransactions) ?? [];
       if (pendingCreates.isNotEmpty) {
         final List<String> remaining = [];
@@ -1351,60 +1896,11 @@ class SyncService {
             if (pid == null && tx.personName != null && tx.personName!.trim().isNotEmpty) {
               pid = await getOrCreatePersonId(tx.personName!, userId: currentUid);
             }
-            try {
-              await ApiService.createTransaction(
-                id: tx.id,
-                type: tx.type,
-                amount: tx.amount,
-                paymentMode: tx.paymentMode,
-                personName: tx.personName,
-                personId: pid,
-                categoryName: tx.categoryName,
-                categoryId: (tx.categoryId != null && _uuidRegex.hasMatch(tx.categoryId!)) ? tx.categoryId : null,
-                notes: tx.notes,
-                dueDate: tx.dueDate,
-                transactionDate: tx.transactionDate,
-                accountId: tx.accountId,
-                accountName: tx.accountName,
-                userId: currentUid,
-              );
-              flushedCount++;
-            } catch (_) {
-              // Direct Supabase upsert fallback
-              final row = <String, dynamic>{
-                'id': tx.id,
-                if (currentUid != null) 'user_id': currentUid,
-                'account_id': tx.accountId,
-                'account_name': tx.accountName,
-                'type': tx.type,
-                'amount': tx.amount,
-                'payment_mode': tx.paymentMode,
-                'transaction_date': tx.transactionDate,
-                'is_settled': tx.isSettled,
-                if (tx.notes != null) 'notes': tx.notes,
-                if (tx.dueDate != null) 'due_date': tx.dueDate,
-                if (pid != null) 'person_id': pid,
-                if (tx.categoryId != null && _uuidRegex.hasMatch(tx.categoryId!)) 'category_id': tx.categoryId,
-                'created_at': tx.createdAt ?? DateTime.now().toIso8601String(),
-              };
-              await _client.from('transactions').upsert(row);
-              flushedCount++;
+            String? cid = (tx.categoryId != null && _uuidRegex.hasMatch(tx.categoryId!)) ? tx.categoryId : null;
+            if (cid == null && tx.categoryName != null && tx.categoryName!.trim().isNotEmpty) {
+              cid = await getOrCreateCategoryId(tx.categoryName!, type: tx.type, userId: currentUid);
             }
-          } catch (e) {
-            remaining.add(itemStr);
-          }
-        }
-        await prefs.setStringList(_kPendingTransactions, remaining);
-      }
 
-      // 2. Flush pending updates
-      final pendingUpdates = prefs.getStringList(_kPendingTransactionUpdates) ?? [];
-      if (pendingUpdates.isNotEmpty) {
-        final List<String> remaining = [];
-        for (final itemStr in pendingUpdates) {
-          try {
-            final Map<String, dynamic> map = jsonDecode(itemStr);
-            final tx = TransactionItem.fromJson(map);
             final row = <String, dynamic>{
               'id': tx.id,
               if (currentUid != null) 'user_id': currentUid,
@@ -1417,10 +1913,66 @@ class SyncService {
               'is_settled': tx.isSettled,
               if (tx.notes != null) 'notes': tx.notes,
               if (tx.dueDate != null) 'due_date': tx.dueDate,
-              if (tx.personId != null && _uuidRegex.hasMatch(tx.personId!)) 'person_id': tx.personId,
-              if (tx.categoryId != null && _uuidRegex.hasMatch(tx.categoryId!)) 'category_id': tx.categoryId,
+              if (pid != null) 'person_id': pid,
+              if (cid != null) 'category_id': cid,
+              'created_at': tx.createdAt ?? DateTime.now().toIso8601String(),
             };
             await _client.from('transactions').upsert(row);
+            flushedCount++;
+          } catch (e) {
+            remaining.add(itemStr);
+          }
+        }
+        await prefs.setStringList(_kPendingTransactions, remaining);
+      }
+
+      // 2. Flush pending updates (explicit .update so cleared fields clear in DB safely!)
+      final pendingUpdates = prefs.getStringList(_kPendingTransactionUpdates) ?? [];
+      if (pendingUpdates.isNotEmpty) {
+        final List<String> remaining = [];
+        for (final itemStr in pendingUpdates) {
+          try {
+            final Map<String, dynamic> map = jsonDecode(itemStr);
+            if (map['_partial_fields'] is Map) {
+              final fields = Map<String, dynamic>.from(map['_partial_fields'] as Map);
+              await _client.from('transactions').update(fields).eq('id', map['id'].toString());
+              flushedCount++;
+              continue;
+            }
+
+            final tx = TransactionItem.fromJson(map);
+            final clearNotes = map['_clear_notes'] == true;
+            final clearDue = map['_clear_due_date'] == true;
+            final clearPerson = map['_clear_person'] == true;
+            final clearCat = map['_clear_category'] == true;
+
+            String? pid = (!clearPerson && tx.personId != null && _uuidRegex.hasMatch(tx.personId!))
+                ? tx.personId
+                : null;
+            if (!clearPerson && pid == null && tx.personName != null && tx.personName!.trim().isNotEmpty) {
+              pid = await getOrCreatePersonId(tx.personName!, userId: currentUid);
+            }
+            String? cid = (!clearCat && tx.categoryId != null && _uuidRegex.hasMatch(tx.categoryId!))
+                ? tx.categoryId
+                : null;
+            if (!clearCat && cid == null && tx.categoryName != null && tx.categoryName!.trim().isNotEmpty) {
+              cid = await getOrCreateCategoryId(tx.categoryName!, type: tx.type, userId: currentUid);
+            }
+
+            final updateFields = <String, dynamic>{
+              'account_id': tx.accountId,
+              'account_name': tx.accountName,
+              'type': tx.type,
+              'amount': tx.amount,
+              'payment_mode': tx.paymentMode,
+              'transaction_date': tx.transactionDate,
+              'is_settled': tx.isSettled,
+              'notes': clearNotes ? null : tx.notes,
+              'due_date': clearDue ? null : tx.dueDate,
+              'person_id': clearPerson ? null : pid,
+              'category_id': clearCat ? null : cid,
+            };
+            await _client.from('transactions').update(updateFields).eq('id', tx.id);
             flushedCount++;
           } catch (e) {
             remaining.add(itemStr);
@@ -1554,11 +2106,16 @@ class SyncService {
       await prefs.remove(_kStatsKey);
       await prefs.remove(_kTransactionsKey);
       await prefs.remove(_kPersonsKey);
+      await prefs.remove(_kCategoriesKey);
       await prefs.remove(_kLastSyncKey);
       await prefs.remove(_kPendingTransactions);
       await prefs.remove(_kPendingTransactionUpdates);
       await prefs.remove(_kPendingTransactionDeletes);
       await prefs.remove(_kPendingCategories);
+      await prefs.remove(_kPendingCategoryUpdates);
+      await prefs.remove(_kPendingCategoryDeletes);
+      await prefs.remove(_kPendingPersons);
+      await updatePendingCount();
     } catch (e) {
       debugPrint('Error clearing sync cache: $e');
     }

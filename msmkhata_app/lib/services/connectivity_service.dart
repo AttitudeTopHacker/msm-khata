@@ -1,8 +1,9 @@
 import 'dart:async';
-import 'dart:io' show InternetAddress, SocketException;
+import 'dart:io' show Socket;
 import 'package:flutter/foundation.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:http/http.dart' as http;
+import '../config/api_config.dart';
 
 class ConnectivityService {
   static final ConnectivityService _instance = ConnectivityService._internal();
@@ -21,40 +22,54 @@ class ConnectivityService {
   /// Callback when status changes (e.g. for showing snackbars)
   Function(bool isConnected)? onStatusChanged;
 
-  bool _initialized = false;
+  /// Optional override used exclusively by automated tests to stub network probes.
+  @visibleForTesting
+  Future<bool> Function()? probeOverride;
 
-  /// Fast initial verification on cold startup (<30ms)
+  bool _initialized = false;
+  bool _fastInitCompleted = false;
+  Future<bool>? _inFlightCheck;
+
+  /// Fast initial verification on cold startup (<10ms if adapter is off; <=750ms worst-case probe)
   Future<bool> initializeFast() async {
+    _fastInitCompleted = true;
     try {
       final results = await _connectivity.checkConnectivity();
       if (results.isEmpty || results.every((r) => r == ConnectivityResult.none)) {
         isOnline.value = false;
         return false;
       }
-      return await checkActualInternet();
+      return await checkActualInternet(timeout: const Duration(milliseconds: 650));
     } catch (_) {
       isOnline.value = false;
       return false;
     }
   }
 
-  /// Static helper to trigger an immediate check on data refresh or button tap
-  static Future<bool> checkNow() => _instance.checkActualInternet();
+  /// Static helper to trigger an immediate connectivity check (adapter + real internet probe)
+  static Future<bool> checkNow() => _instance.checkConnectivity();
 
   void initialize({Function(bool isConnected)? onStatusChanged}) {
+    this.onStatusChanged = onStatusChanged;
     if (_initialized) return;
     _initialized = true;
-    this.onStatusChanged = onStatusChanged;
 
     // 1. Listen to OS-level connectivity events (Triggers immediately when WiFi/Data is turned off or on)
     _subscription = _connectivity.onConnectivityChanged.listen((results) {
       _evaluateConnectivity(results);
     });
 
-    // 2. Initial check on application open / launch
-    checkConnectivity();
-
-    // NOTE: Heartbeat timer completely removed as requested (saves battery, 0 background network load)
+    // 2. If fast startup probe wasn't run yet (or timed out while adapter was up), verify cleanly in background
+    if (!_fastInitCompleted) {
+      checkConnectivity();
+    } else if (!isOnline.value) {
+      // Non-blocking longer follow-up only when adapter might be slow 2G/3G on launch
+      _connectivity.checkConnectivity().then((results) {
+        if (results.isNotEmpty && !results.every((r) => r == ConnectivityResult.none)) {
+          checkActualInternet(timeout: const Duration(milliseconds: 1400));
+        }
+      }).catchError((_) {});
+    }
   }
 
   Future<void> _evaluateConnectivity(List<ConnectivityResult> results) async {
@@ -64,41 +79,79 @@ class ConnectivityService {
       return;
     }
 
-    // OS reports connected to a network adapter -> verify real internet access instantly
+    // OS reports connected to a network adapter -> verify real internet access via TCP/HTTP
     await checkActualInternet();
   }
 
-  /// Probes real internet access in <100ms without waking up or consuming Render backend hours
-  Future<bool> checkActualInternet() async {
+  Future<bool> _probeAnyTcpHost(List<String> hosts, int port, Duration timeout) {
+    final completer = Completer<bool>();
+    int remaining = hosts.length;
+    if (remaining == 0) return Future.value(false);
+
+    for (final host in hosts) {
+      if (host.isEmpty) {
+        remaining--;
+        if (remaining == 0 && !completer.isCompleted) completer.complete(false);
+        continue;
+      }
+      Socket.connect(host, port, timeout: timeout).then((socket) {
+        socket.destroy();
+        if (!completer.isCompleted) completer.complete(true);
+      }).catchError((_) {
+        remaining--;
+        if (remaining == 0 && !completer.isCompleted) completer.complete(false);
+      });
+    }
+
+    return completer.future.timeout(
+      timeout + const Duration(milliseconds: 100),
+      onTimeout: () => false,
+    );
+  }
+
+  /// Probes real two-way internet connectivity (concurrency-safe, zero Render hits).
+  Future<bool> checkActualInternet({Duration timeout = const Duration(milliseconds: 1200)}) {
+    if (_inFlightCheck != null) return _inFlightCheck!;
+    _inFlightCheck = _performCheckActualInternet(timeout: timeout).whenComplete(() {
+      _inFlightCheck = null;
+    });
+    return _inFlightCheck!;
+  }
+
+  Future<bool> _performCheckActualInternet({required Duration timeout}) async {
     isChecking.value = true;
     bool connected = false;
 
     try {
-      if (!kIsWeb) {
-        // Native (Android, Linux, Windows): Fast socket check with 400ms timeout
-        try {
-          final result = await InternetAddress.lookup('1.1.1.1')
-              .timeout(const Duration(milliseconds: 400));
-          if (result.isNotEmpty && result[0].rawAddress.isNotEmpty) {
-            connected = true;
-          }
-        } on SocketException catch (_) {
-          connected = false;
-        } catch (_) {
-          // Backup fallback to Google DNS
-          try {
-            final backup = await InternetAddress.lookup('google.com')
-                .timeout(const Duration(milliseconds: 400));
-            connected = backup.isNotEmpty && backup[0].rawAddress.isNotEmpty;
-          } catch (_) {
-            connected = false;
-          }
-        }
+      if (probeOverride != null) {
+        connected = await probeOverride!();
       } else {
-        // Web platform: Fast HTTP HEAD to Cloudflare
-        final res = await http.head(Uri.parse('https://1.1.1.1'))
-            .timeout(const Duration(milliseconds: 600));
-        connected = res.statusCode >= 200 && res.statusCode < 400;
+        // Short-circuit if OS adapters are all disabled
+        try {
+          final results = await _connectivity.checkConnectivity();
+          if (results.isEmpty || results.every((r) => r == ConnectivityResult.none)) {
+            isChecking.value = false;
+            _updateStatus(false);
+            return false;
+          }
+        } catch (_) {}
+
+        if (!kIsWeb) {
+          // Real TCP handshake probe to Cloudflare (1.1.1.1:443) & Supabase host (:443).
+          // Unlike InternetAddress.lookup('1.1.1.1'), Socket.connect requires real internet packets.
+          final supabaseHost = Uri.tryParse(ApiConfig.supabaseUrl)?.host ?? '';
+          connected = await _probeAnyTcpHost(
+            ['1.1.1.1', if (supabaseHost.isNotEmpty) supabaseHost],
+            443,
+            timeout,
+          );
+        } else {
+          // Web platform: Fast HTTP HEAD to Supabase auth health endpoint
+          final res = await http
+              .head(Uri.parse('${ApiConfig.supabaseUrl}/auth/v1/health'))
+              .timeout(timeout);
+          connected = res.statusCode >= 200 && res.statusCode < 500;
+        }
       }
     } catch (_) {
       connected = false;
@@ -111,6 +164,9 @@ class ConnectivityService {
 
   Future<bool> checkConnectivity() async {
     try {
+      if (probeOverride != null) {
+        return await checkActualInternet();
+      }
       final results = await _connectivity.checkConnectivity();
       if (results.isEmpty || results.every((r) => r == ConnectivityResult.none)) {
         _updateStatus(false);
@@ -134,5 +190,8 @@ class ConnectivityService {
 
   void dispose() {
     _subscription?.cancel();
+    _subscription = null;
+    _initialized = false;
+    _fastInitCompleted = false;
   }
 }

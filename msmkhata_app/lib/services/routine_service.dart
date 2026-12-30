@@ -6,6 +6,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/routine_entry.dart';
 import 'auth_service.dart';
 import 'connectivity_service.dart';
+import 'sync_service.dart';
 
 /// Enterprise Service managing Daily Routine Work Diary & Custom Categories
 ///
@@ -76,6 +77,8 @@ class RoutineService {
   static final ValueNotifier<int> dataVersion = ValueNotifier<int>(0);
   static final ValueNotifier<bool> isSyncing = ValueNotifier<bool>(false);
   static bool _initialized = false;
+  static bool _connectivityListenerAdded = false;
+  static Future<void>? _syncPendingFuture;
 
   /// Helper: Generate RFC 4122 v4 UUID
   static String generateUuidV4() {
@@ -121,14 +124,18 @@ class RoutineService {
 
       dataVersion.value++;
 
-      // 3. Listen for internet reconnection to flush offline queue & refresh cloud data
-      ConnectivityService().isOnline.addListener(() async {
-        if (ConnectivityService().isOnline.value) {
-          await syncPending();
-          await fetchCategories();
-          await fetchEntries();
-        }
-      });
+      // 3. Listen for internet reconnection to flush offline queue & refresh cloud data (register once)
+      if (!_connectivityListenerAdded) {
+        _connectivityListenerAdded = true;
+        ConnectivityService().isOnline.addListener(() async {
+          if (ConnectivityService().isOnline.value) {
+            await AuthService.ensureSessionRefreshed();
+            await syncPending();
+            await fetchCategories();
+            await fetchEntries();
+          }
+        });
+      }
 
       // 4. Background cloud sync on app start if online
       if (ConnectivityService().isOnline.value) {
@@ -182,15 +189,33 @@ class RoutineService {
       final List<RoutineEntry> remoteEntries =
           (rows as List).map((e) => RoutineEntry.fromJson(e)).toList();
 
-      // Merge: preserve local entries that haven't synced yet
-      for (final local in cachedEntries) {
-        if (!remoteEntries.any((r) => r.id == local.id)) {
-          remoteEntries.add(local);
+      final prefs = await SharedPreferences.getInstance();
+      final pendingDeleteIds = (prefs.getStringList(_kPendingRoutineDeletes) ?? []).toSet();
+      final Map<String, RoutineEntry> pendingEntriesById = {};
+      for (final s in prefs.getStringList(_kPendingRoutineEntries) ?? []) {
+        try {
+          final pe = RoutineEntry.fromJson(jsonDecode(s));
+          if (!pendingDeleteIds.contains(pe.id)) {
+            pendingEntriesById[pe.id] = pe;
+          }
+        } catch (_) {}
+      }
+
+      // Apply pending local edits over stale cloud rows and drop remotely deleted entries
+      final List<RoutineEntry> merged = remoteEntries
+          .where((r) => !pendingDeleteIds.contains(r.id))
+          .map((r) => pendingEntriesById[r.id] ?? r)
+          .toList();
+
+      // Add ONLY offline-created pending entries not yet in remote
+      for (final pending in pendingEntriesById.values) {
+        if (!merged.any((r) => r.id == pending.id)) {
+          merged.add(pending);
         }
       }
 
-      remoteEntries.sort((a, b) => b.date.compareTo(a.date));
-      cachedEntries = remoteEntries;
+      merged.sort((a, b) => b.date.compareTo(a.date));
+      cachedEntries = merged;
       await _persistEntries();
       return cachedEntries;
     } catch (e) {
@@ -208,14 +233,31 @@ class RoutineService {
     }
 
     try {
+      await syncPending();
       final userId = AuthService.currentUserId;
       var query = _client.from('routine_categories').select('*');
       if (userId != null) {
         query = query.eq('user_id', userId);
       }
       final rows = await query.order('created_at', ascending: true);
-      final List<RoutineCategory> cloudCustom =
-          (rows as List).map((e) => RoutineCategory.fromJson(e)).toList();
+      final prefs = await SharedPreferences.getInstance();
+      final pendingCatDeleteIds =
+          (prefs.getStringList(_kPendingRoutineCategoryDeletes) ?? []).toSet();
+
+      final List<RoutineCategory> cloudCustom = (rows as List)
+          .map((e) => RoutineCategory.fromJson(e))
+          .where((c) => !pendingCatDeleteIds.contains(c.id))
+          .toList();
+
+      for (final s in prefs.getStringList(_kPendingRoutineCategories) ?? []) {
+        try {
+          final pendingCat = RoutineCategory.fromJson(jsonDecode(s));
+          if (!pendingCatDeleteIds.contains(pendingCat.id) &&
+              !cloudCustom.any((c) => c.id == pendingCat.id)) {
+            cloudCustom.add(pendingCat);
+          }
+        } catch (_) {}
+      }
 
       allCategories = [...defaultCategories, ...cloudCustom];
       await _persistCustomCategories();
@@ -301,13 +343,34 @@ class RoutineService {
     cachedEntries.removeWhere((e) => e.id == id);
     await _persistEntries();
 
-    if (ConnectivityService().isOnline.value) {
-      try {
-        await _client.from('routine_entries').delete().eq('id', id);
-      } catch (_) {
-        await _queuePendingDelete(id);
+    bool wasUnsyncedLocalOnly = false;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final pending = prefs.getStringList(_kPendingRoutineEntries) ?? [];
+      final beforeLen = pending.length;
+      pending.removeWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == id;
+        } catch (_) {
+          return false;
+        }
+      });
+      if (pending.length < beforeLen) {
+        wasUnsyncedLocalOnly = true;
+        await prefs.setStringList(_kPendingRoutineEntries, pending);
       }
-    } else {
+      await SyncService.updatePendingCount();
+    } catch (_) {}
+
+    if (ConnectivityService().isOnline.value) {
+      if (!wasUnsyncedLocalOnly) {
+        try {
+          await _client.from('routine_entries').delete().eq('id', id);
+        } catch (_) {
+          await _queuePendingDelete(id);
+        }
+      }
+    } else if (!wasUnsyncedLocalOnly) {
       await _queuePendingDelete(id);
     }
   }
@@ -349,13 +412,34 @@ class RoutineService {
     allCategories.removeWhere((c) => c.id == id && c.isCustom);
     await _persistCustomCategories();
 
-    if (ConnectivityService().isOnline.value) {
-      try {
-        await _client.from('routine_categories').delete().eq('id', id);
-      } catch (_) {
-        await _queuePendingCategoryDelete(id);
+    bool wasUnsyncedLocalOnly = false;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final pending = prefs.getStringList(_kPendingRoutineCategories) ?? [];
+      final beforeLen = pending.length;
+      pending.removeWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == id;
+        } catch (_) {
+          return false;
+        }
+      });
+      if (pending.length < beforeLen) {
+        wasUnsyncedLocalOnly = true;
+        await prefs.setStringList(_kPendingRoutineCategories, pending);
       }
-    } else {
+      await SyncService.updatePendingCount();
+    } catch (_) {}
+
+    if (ConnectivityService().isOnline.value) {
+      if (!wasUnsyncedLocalOnly) {
+        try {
+          await _client.from('routine_categories').delete().eq('id', id);
+        } catch (_) {
+          await _queuePendingCategoryDelete(id);
+        }
+      }
+    } else if (!wasUnsyncedLocalOnly) {
       await _queuePendingCategoryDelete(id);
     }
   }
@@ -380,8 +464,16 @@ class RoutineService {
     try {
       final prefs = await SharedPreferences.getInstance();
       final list = prefs.getStringList(_kPendingRoutineEntries) ?? [];
+      list.removeWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == entry.id;
+        } catch (_) {
+          return false;
+        }
+      });
       list.add(jsonEncode(entry.toJson()));
       await prefs.setStringList(_kPendingRoutineEntries, list);
+      await SyncService.updatePendingCount();
     } catch (_) {}
   }
 
@@ -389,8 +481,16 @@ class RoutineService {
     try {
       final prefs = await SharedPreferences.getInstance();
       final list = prefs.getStringList(_kPendingRoutineCategories) ?? [];
+      list.removeWhere((s) {
+        try {
+          return (jsonDecode(s)['id']?.toString() ?? '') == cat.id;
+        } catch (_) {
+          return false;
+        }
+      });
       list.add(jsonEncode(cat.toJson()));
       await prefs.setStringList(_kPendingRoutineCategories, list);
+      await SyncService.updatePendingCount();
     } catch (_) {}
   }
 
@@ -398,8 +498,11 @@ class RoutineService {
     try {
       final prefs = await SharedPreferences.getInstance();
       final list = prefs.getStringList(_kPendingRoutineDeletes) ?? [];
-      list.add(id);
-      await prefs.setStringList(_kPendingRoutineDeletes, list);
+      if (!list.contains(id)) {
+        list.add(id);
+        await prefs.setStringList(_kPendingRoutineDeletes, list);
+        await SyncService.updatePendingCount();
+      }
     } catch (_) {}
   }
 
@@ -410,19 +513,29 @@ class RoutineService {
       if (!list.contains(id)) {
         list.add(id);
         await prefs.setStringList(_kPendingRoutineCategoryDeletes, list);
+        await SyncService.updatePendingCount();
       }
     } catch (_) {}
   }
 
-  /// Flush pending changes to Supabase when internet connectivity is available
-  static Future<void> syncPending() async {
+  /// Flush pending changes to Supabase when internet connectivity is available (concurrency-safe)
+  static Future<void> syncPending() {
+    if (!ConnectivityService().isOnline.value) return Future.value();
+    if (_syncPendingFuture != null) return _syncPendingFuture!;
+    _syncPendingFuture = _performSyncPending().whenComplete(() {
+      _syncPendingFuture = null;
+    });
+    return _syncPendingFuture!;
+  }
+
+  static Future<void> _performSyncPending() async {
     if (!ConnectivityService().isOnline.value) return;
 
     try {
       final prefs = await SharedPreferences.getInstance();
       final currentUid = AuthService.currentUserId;
 
-      // 0. Flush pending category deletes FIRST
+      // 0. Flush pending category deletes & entry deletes FIRST
       final pendingCatDeletes = prefs.getStringList(_kPendingRoutineCategoryDeletes) ?? [];
       if (pendingCatDeletes.isNotEmpty) {
         final List<String> remaining = [];
@@ -434,6 +547,19 @@ class RoutineService {
           }
         }
         await prefs.setStringList(_kPendingRoutineCategoryDeletes, remaining);
+      }
+
+      final pendingDeletes = prefs.getStringList(_kPendingRoutineDeletes) ?? [];
+      if (pendingDeletes.isNotEmpty) {
+        final List<String> remaining = [];
+        for (final id in pendingDeletes) {
+          try {
+            await _client.from('routine_entries').delete().eq('id', id);
+          } catch (e) {
+            remaining.add(id);
+          }
+        }
+        await prefs.setStringList(_kPendingRoutineDeletes, remaining);
       }
 
       // 1. Flush pending categories
@@ -465,22 +591,10 @@ class RoutineService {
         }
         await prefs.setStringList(_kPendingRoutineEntries, remaining);
       }
-
-      // 3. Flush pending entry deletes
-      final pendingDeletes = prefs.getStringList(_kPendingRoutineDeletes) ?? [];
-      if (pendingDeletes.isNotEmpty) {
-        final List<String> remaining = [];
-        for (final id in pendingDeletes) {
-          try {
-            await _client.from('routine_entries').delete().eq('id', id);
-          } catch (e) {
-            remaining.add(id);
-          }
-        }
-        await prefs.setStringList(_kPendingRoutineDeletes, remaining);
-      }
     } catch (e) {
       debugPrint('RoutineService syncPending notice: $e');
+    } finally {
+      await SyncService.updatePendingCount();
     }
   }
 
@@ -499,6 +613,7 @@ class RoutineService {
       await prefs.remove(_kPendingRoutineDeletes);
       await prefs.remove(_kPendingRoutineCategories);
       await prefs.remove(_kPendingRoutineCategoryDeletes);
+      await SyncService.updatePendingCount();
     } catch (_) {}
   }
 }

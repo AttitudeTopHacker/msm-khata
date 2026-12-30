@@ -36,6 +36,7 @@ class AccountService {
       ValueNotifier<AccountBook>(defaultAccount);
 
   static bool _initialized = false;
+  static bool _connectivityListenerAdded = false;
   static bool _isSyncingAccounts = false;
 
   /// Initialize accounts on app startup. Always sets active account to the default first account.
@@ -72,15 +73,21 @@ class AccountService {
       );
       activeAccountNotifier.value = primary;
 
-      // Listen for internet reconnect to auto-flush offline accounts
-      ConnectivityService().isOnline.addListener(() async {
-        if (ConnectivityService().isOnline.value) {
-          await syncAccounts();
-        }
-      });
+      // Listen for internet reconnect to auto-flush offline accounts (register once)
+      if (!_connectivityListenerAdded) {
+        _connectivityListenerAdded = true;
+        ConnectivityService().isOnline.addListener(() async {
+          if (ConnectivityService().isOnline.value) {
+            await AuthService.ensureSessionRefreshed();
+            await syncAccounts();
+          }
+        });
+      }
 
-      // Background cloud sync if user is logged in
-      syncAccounts();
+      // Background cloud sync if user is logged in and online
+      if (ConnectivityService().isOnline.value) {
+        syncAccounts();
+      }
     } catch (e) {
       debugPrint('AccountService init error: $e');
     }
@@ -88,6 +95,7 @@ class AccountService {
 
   /// Sync all account books with Supabase (Two-way cloud synchronization with offline queue flush)
   static Future<void> syncAccounts() async {
+    if (!ConnectivityService().isOnline.value) return;
     if (_isSyncingAccounts) return;
     _isSyncingAccounts = true;
 
@@ -107,7 +115,7 @@ class AccountService {
         final List<String> remainingDeletes = [];
         for (final delId in pendingDeletes) {
           try {
-            await client.from('account_books').delete().eq('id', delId);
+            await client.from('account_books').delete().eq('id', delId).eq('user_id', userId);
           } catch (e) {
             remainingDeletes.add(delId);
           }
@@ -137,12 +145,13 @@ class AccountService {
         await prefs.setStringList(_kPendingAccountBooks, remainingBooks);
       }
 
-      // 1. Fetch remote account books from Supabase
+      // 1. Fetch remote account books from Supabase (scoped to current user)
       List<AccountBook> remoteBooks = [];
       try {
         final res = await client
             .from('account_books')
             .select()
+            .eq('user_id', userId)
             .order('created_at', ascending: true);
 
         final List<dynamic> data = res as List<dynamic>;
@@ -157,6 +166,7 @@ class AccountService {
         final txRes = await client
             .from('transactions')
             .select('account_id, account_name')
+            .eq('user_id', userId)
             .not('account_id', 'is', null);
 
         final List<dynamic> txRows = txRes as List<dynamic>;
@@ -343,9 +353,11 @@ class AccountService {
     final userId = AuthService.currentUserId;
     if (ConnectivityService().isOnline.value && userId != null && userId.isNotEmpty) {
       try {
-        await Supabase.instance.client.from('account_books').update({
-          'name': newName.trim(),
-        }).eq('id', accountId);
+        await Supabase.instance.client
+            .from('account_books')
+            .update({'name': newName.trim()})
+            .eq('id', accountId)
+            .eq('user_id', userId);
       } catch (e) {
         debugPrint('Error renaming account in Supabase, queuing offline: $e');
         await _queuePendingAccount(renamedBook);
@@ -375,7 +387,11 @@ class AccountService {
     final userId = AuthService.currentUserId;
     if (ConnectivityService().isOnline.value && userId != null && userId.isNotEmpty) {
       try {
-        await Supabase.instance.client.from('account_books').delete().eq('id', accountId);
+        await Supabase.instance.client
+            .from('account_books')
+            .delete()
+            .eq('id', accountId)
+            .eq('user_id', userId);
       } catch (e) {
         debugPrint('Error deleting account in Supabase, queuing offline: $e');
         await _queuePendingDelete(accountId);

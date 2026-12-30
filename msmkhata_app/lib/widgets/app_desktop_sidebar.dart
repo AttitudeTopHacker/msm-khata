@@ -6,6 +6,7 @@ import '../screens/grocery_dashboard_screen.dart';
 import '../screens/admin_panel_screen.dart';
 import '../services/account_service.dart';
 import '../services/auth_service.dart';
+import '../services/connectivity_service.dart';
 import '../services/security_service.dart';
 import '../services/theme_service.dart';
 import 'account_switcher_modal.dart';
@@ -214,14 +215,30 @@ class AppDesktopSidebar extends StatelessWidget {
                         title: 'Cloud Resync',
                         subtitle: 'Sync with Supabase',
                         tooltip: 'Sync Ledger Now',
-                        onTap: () {
-                          if (onRefresh != null) onRefresh!();
-                          ScaffoldMessenger.of(context).showSnackBar(
+                        onTap: () async {
+                          final messenger = ScaffoldMessenger.of(context);
+                          messenger.showSnackBar(
                             const SnackBar(
-                              content: Text('Syncing latest transactions with Supabase...'),
+                              content: Text('Checking connection & syncing with Supabase...'),
                               backgroundColor: Color(0xFF4F46E5),
                               behavior: SnackBarBehavior.floating,
                               duration: Duration(seconds: 2),
+                            ),
+                          );
+                          final synced = await AuthService.syncAllModulesNow();
+                          if (onRefresh != null) onRefresh!();
+                          messenger.removeCurrentSnackBar();
+                          messenger.showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                synced
+                                    ? 'All ledgers synchronised with Supabase Cloud.'
+                                    : 'Device is offline. Entries remain saved locally and will sync automatically.',
+                              ),
+                              backgroundColor:
+                                  synced ? const Color(0xFF10B981) : const Color(0xFFF59E0B),
+                              behavior: SnackBarBehavior.floating,
+                              duration: const Duration(seconds: 3),
                             ),
                           );
                         },
@@ -848,12 +865,23 @@ class AppDesktopSidebar extends StatelessWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
-                Text(
-                  AuthService.isAuthenticated ? 'Online Cloud' : 'Encrypted Local',
-                  style: TextStyle(
-                    color: AuthService.isAuthenticated ? const Color(0xFF10B981) : const Color(0xFF94A3B8),
-                    fontSize: 9.5,
-                  ),
+                ValueListenableBuilder<bool>(
+                  valueListenable: ConnectivityService().isOnline,
+                  builder: (context, isOnline, _) {
+                    final String subtitle = !AuthService.isAuthenticated
+                        ? 'Encrypted Local'
+                        : (isOnline ? 'Online Cloud' : 'Offline Mode');
+                    final Color subColor = !AuthService.isAuthenticated
+                        ? const Color(0xFF94A3B8)
+                        : (isOnline ? const Color(0xFF10B981) : const Color(0xFFF59E0B));
+                    return Text(
+                      subtitle,
+                      style: TextStyle(
+                        color: subColor,
+                        fontSize: 9.5,
+                      ),
+                    );
+                  },
                 ),
               ],
             ),
@@ -903,9 +931,9 @@ class AppDesktopSidebar extends StatelessWidget {
             ),
           ],
         ),
-        content: const Text(
-          'Are you sure you want to sign out from your MsmKhata account?\n\nYour ledger entries, contacts, and balances will remain safe and synchronised in your isolated cloud database.',
-          style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13, height: 1.4),
+        content: Text(
+          'Are you sure you want to sign out from your MsmKhata account?\n\n${AuthService.getSignOutSummaryText()}',
+          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 13, height: 1.4),
         ),
         actions: [
           TextButton(

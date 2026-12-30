@@ -223,9 +223,9 @@ class _AuthScreenState extends State<AuthScreen> {
             ),
           ],
         ),
-        content: const Text(
-          'Are you sure you want to sign out from your MsmKhata account?\n\nYour ledger entries, contacts, and balances will remain safe and synchronised in your isolated cloud database.',
-          style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13, height: 1.4),
+        content: Text(
+          'Are you sure you want to sign out from your MsmKhata account?\n\n${AuthService.getSignOutSummaryText()}',
+          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 13, height: 1.4),
         ),
         actions: [
           TextButton(
@@ -315,7 +315,6 @@ class _AuthScreenState extends State<AuthScreen> {
     final avatar = AuthService.avatarUrl;
     final name = AuthService.displayName;
     final email = AuthService.email;
-    final isOnline = ConnectivityService().isOnline.value;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -366,38 +365,41 @@ class _AuthScreenState extends State<AuthScreen> {
                 spacing: 8,
                 runSpacing: 6,
                 children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
-                    decoration: BoxDecoration(
-                      color: isOnline
-                          ? const Color(0xFF10B981).withValues(alpha: 0.15)
-                          : const Color(0xFFF59E0B).withValues(alpha: 0.15),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(
+                  ValueListenableBuilder<bool>(
+                    valueListenable: ConnectivityService().isOnline,
+                    builder: (context, isOnline, _) => Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+                      decoration: BoxDecoration(
                         color: isOnline
-                            ? const Color(0xFF10B981).withValues(alpha: 0.8)
-                            : const Color(0xFFF59E0B).withValues(alpha: 0.8),
-                        width: 0.8,
+                            ? const Color(0xFF10B981).withValues(alpha: 0.15)
+                            : const Color(0xFFF59E0B).withValues(alpha: 0.15),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(
+                          color: isOnline
+                              ? const Color(0xFF10B981).withValues(alpha: 0.8)
+                              : const Color(0xFFF59E0B).withValues(alpha: 0.8),
+                          width: 0.8,
+                        ),
                       ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          isOnline ? Icons.cloud_done_rounded : Icons.cloud_off_rounded,
-                          color: isOnline ? const Color(0xFF10B981) : const Color(0xFFF59E0B),
-                          size: 14,
-                        ),
-                        const SizedBox(width: 5),
-                        Text(
-                          isOnline ? 'Cloud Sync Active' : 'Offline Mode (Locally Secured)',
-                          style: TextStyle(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            isOnline ? Icons.cloud_done_rounded : Icons.cloud_off_rounded,
                             color: isOnline ? const Color(0xFF10B981) : const Color(0xFFF59E0B),
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.bold,
+                            size: 14,
                           ),
-                        ),
-                      ],
+                          const SizedBox(width: 5),
+                          Text(
+                            isOnline ? 'Cloud Sync Active' : 'Offline Mode (Locally Secured)',
+                            style: TextStyle(
+                              color: isOnline ? const Color(0xFF10B981) : const Color(0xFFF59E0B),
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                   Container(

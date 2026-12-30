@@ -192,14 +192,30 @@ class AppSideDrawer extends StatelessWidget {
                               title: 'Force Cloud Resync',
                               subtitle: 'Refresh local cache with Supabase server',
                               onTap: () async {
+                                final messenger = ScaffoldMessenger.of(context);
                                 Navigator.pop(context);
-                                if (onRefresh != null) onRefresh!();
-                                ScaffoldMessenger.of(context).showSnackBar(
+                                messenger.showSnackBar(
                                   const SnackBar(
-                                    content: Text('Syncing latest transactions with cloud...'),
+                                    content: Text('Checking connection & syncing with Supabase...'),
                                     backgroundColor: Color(0xFF4F46E5),
                                     behavior: SnackBarBehavior.floating,
                                     duration: Duration(seconds: 2),
+                                  ),
+                                );
+                                final synced = await AuthService.syncAllModulesNow();
+                                if (onRefresh != null) onRefresh!();
+                                messenger.removeCurrentSnackBar();
+                                messenger.showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      synced
+                                          ? 'All ledgers synchronised with Supabase Cloud.'
+                                          : 'Device is offline. Entries remain saved locally and will sync automatically.',
+                                    ),
+                                    backgroundColor:
+                                        synced ? const Color(0xFF10B981) : const Color(0xFFF59E0B),
+                                    behavior: SnackBarBehavior.floating,
+                                    duration: const Duration(seconds: 3),
                                   ),
                                 );
                               },
@@ -1161,9 +1177,9 @@ class AppSideDrawer extends StatelessWidget {
             ),
           ],
         ),
-        content: const Text(
-          'Are you sure you want to sign out from your MsmKhata account?\n\nYour ledger entries, contacts, and balances will remain safe and synchronised in your isolated cloud database.',
-          style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13, height: 1.4),
+        content: Text(
+          'Are you sure you want to sign out from your MsmKhata account?\n\n${AuthService.getSignOutSummaryText()}',
+          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 13, height: 1.4),
         ),
         actions: [
           TextButton(

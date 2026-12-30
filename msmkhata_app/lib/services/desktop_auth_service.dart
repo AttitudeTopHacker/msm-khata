@@ -98,14 +98,14 @@ class DesktopLoopbackAuth {
             // 2. Exchange with Supabase session if code or access token is present
             try {
               final authRes = await Supabase.instance.client.auth.getSessionFromUrl(Uri.parse(rawUrl));
-              final pToken = authRes.session?.providerToken ??
+              final pToken = authRes.session.providerToken ??
                              Supabase.instance.client.auth.currentSession?.providerToken;
               if (pToken != null && pToken.isNotEmpty && !pToken.startsWith('eyJ')) {
                 final prefs = await SharedPreferences.getInstance();
                 await prefs.setString('google_drive_access_token', pToken);
                 _completeAuth(pToken);
-              } else if (authRes.session != null) {
-                _completeAuth(authRes.session?.accessToken);
+              } else {
+                _completeAuth(authRes.session.accessToken);
               }
             } catch (e) {
               debugPrint('Loopback getSessionFromUrl notice: $e');
@@ -139,14 +139,14 @@ class DesktopLoopbackAuth {
           }
 
           final authRes = await Supabase.instance.client.auth.getSessionFromUrl(uri);
-          final pToken = authRes.session?.providerToken ??
+          final pToken = authRes.session.providerToken ??
                          Supabase.instance.client.auth.currentSession?.providerToken;
           if (pToken != null && pToken.isNotEmpty && !pToken.startsWith('eyJ')) {
             final prefs = await SharedPreferences.getInstance();
             await prefs.setString('google_drive_access_token', pToken);
             _completeAuth(pToken);
-          } else if (authRes.session != null) {
-            _completeAuth(authRes.session?.accessToken);
+          } else {
+            _completeAuth(authRes.session.accessToken);
           }
         } catch (e) {
           debugPrint('Loopback query session error: $e');

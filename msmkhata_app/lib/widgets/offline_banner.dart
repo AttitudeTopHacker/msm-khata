@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../services/auth_service.dart';
 import '../services/connectivity_service.dart';
 import '../services/sync_service.dart';
 
@@ -13,7 +14,33 @@ class OfflineNoticeBar extends StatelessWidget {
       valueListenable: connectivity.isOnline,
       builder: (context, isOnline, _) {
         if (isOnline) {
-          return const SizedBox.shrink();
+          return ValueListenableBuilder<bool>(
+            valueListenable: AuthService.sessionExpiredNotifier,
+            builder: (context, sessionExpired, _) {
+              if (!sessionExpired) return const SizedBox.shrink();
+              return const Material(
+                color: Color(0xFFD97706),
+                child: SafeArea(
+                  bottom: false,
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                    child: Row(
+                      children: [
+                        Icon(Icons.lock_clock_rounded, color: Colors.white, size: 18),
+                        SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            'Cloud session expired. Please sign out and sign in again from Profile to sync pending changes.',
+                            style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            },
+          );
         }
 
         return ValueListenableBuilder<int>(

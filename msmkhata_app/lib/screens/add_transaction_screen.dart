@@ -124,8 +124,20 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
   }
 
   Future<void> _loadAccountBalance() async {
+    final activeAccount = AccountService.activeAccountNotifier.value;
+    // Instant local balance first (0ms & offline safe)
+    final localStats = (SyncService.cachedStats != null &&
+            SyncService.cachedStats!.activeAccountId == activeAccount.id)
+        ? SyncService.cachedStats!
+        : SyncService.recalculateStatsLocally(accountId: activeAccount.id);
+    if (mounted) {
+      setState(() {
+        _availableBalance = localStats.netAccountBalance;
+      });
+    }
+
+    if (!ConnectivityService().isOnline.value) return;
     try {
-      final activeAccount = AccountService.activeAccountNotifier.value;
       final stats = await ApiService.getDashboardStats(accountId: activeAccount.id);
       if (mounted) {
         setState(() {
@@ -410,14 +422,14 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
                         return;
                       }
 
-                      // Offline/local fallback with RFC 4122 v4 UUID & automatic cloud sync queue
                       final localCat = Category(
                         id: SyncService.generateUuidV4(),
                         name: name,
                         type: _selectedType == 'INCOME' ? 'INCOME' : 'EXPENSE',
                         color: selectedHex,
                       );
-                      SyncService.queuePendingCategory(localCat);
+                      await SyncService.queuePendingCategory(localCat);
+                      await SyncService.upsertCategoryInLocalCache(localCat);
                       if (mounted) {
                         setState(() {
                           _categories.removeWhere((c) => c.name.toLowerCase() == localCat.name.toLowerCase());
@@ -814,7 +826,7 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
 
                     try {
                       Category updatedCat;
-                      if (!cat.id.startsWith('c') && !cat.id.startsWith('local_')) {
+                      if (!RegExp(r'^c\d+$').hasMatch(cat.id) && !cat.id.startsWith('local_')) {
                         updatedCat = await ApiService.updateCategory(
                           id: cat.id,
                           name: newName,
@@ -841,6 +853,7 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
                           );
                         }
                       }
+                      SyncService.recalculateStatsLocally();
                       SyncService.dataVersion.value++;
 
                       if (mounted) {
@@ -938,7 +951,7 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
 
     // 3. Delete from backend/local
     try {
-      if (!cat.id.startsWith('c') && !cat.id.startsWith('local_')) {
+      if (!RegExp(r'^c\d+$').hasMatch(cat.id) && !cat.id.startsWith('local_')) {
         await ApiService.deleteCategory(cat.id);
       }
       if (mounted) {
@@ -1067,29 +1080,7 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
       if (!shouldProceed) return;
     }
 
-    // Offline Safety Guard: Disallow mutations while offline to guarantee zero ledger conflict
-    if (!ConnectivityService().isOnline.value) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          behavior: SnackBarBehavior.floating,
-          backgroundColor: Color(0xFFEF4444),
-          content: Row(
-            children: [
-              Icon(Icons.wifi_off_rounded, color: Colors.white, size: 20),
-              SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  'You are offline. To protect ledger integrity, please connect to the internet before adding or updating entries.',
-                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
-                ),
-              ),
-            ],
-          ),
-        ),
-      );
-      return;
-    }
-
+    // Works 100% Online + Offline (saved locally in 0ms & auto-synced on reconnect)
     setState(() => _isLoading = true);
 
     try {

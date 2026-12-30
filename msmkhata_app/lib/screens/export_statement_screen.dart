@@ -40,10 +40,12 @@ class _ExportStatementScreenState extends State<ExportStatementScreen> {
     setState(() => _isLoading = true);
     final activeAccount = _effectiveAccount;
 
-    DashboardStats? s = SyncService.cachedStats;
-    List<TransactionItem> txs = SyncService.cachedTransactions
-        .where((t) => t.accountId == activeAccount.id)
-        .toList();
+    DashboardStats? s = (SyncService.cachedStats != null &&
+            SyncService.cachedStats!.activeAccountId == activeAccount.id)
+        ? SyncService.cachedStats!
+        : SyncService.recalculateStatsLocally(accountId: activeAccount.id);
+    List<TransactionItem> txs =
+        SyncService.getFilteredCachedTransactions(accountId: activeAccount.id);
 
     try {
       final freshStats = await ApiService.getDashboardStats(accountId: activeAccount.id);
@@ -51,24 +53,7 @@ class _ExportStatementScreenState extends State<ExportStatementScreen> {
       s = freshStats;
       txs = freshTxs;
     } catch (_) {
-      s ??= DashboardStats(
-        netAccountBalance: 0,
-        totalMoneyIn: 0,
-        totalMoneyOut: 0,
-        totalReceivable: 0,
-        totalPayable: 0,
-        netLenDenPosition: 0,
-        totalIncome: 0,
-        totalExpense: 0,
-        netSavings: 0,
-        peopleToReceiveCount: 0,
-        peopleToPayCount: 0,
-        totalTransactionsCount: txs.length,
-        categoryBreakdown: const [],
-        topDebtors: const [],
-        topCreditors: const [],
-        monthlyTrends: const [],
-      );
+      s = SyncService.recalculateStatsLocally(accountId: activeAccount.id);
     }
 
     if (mounted) {

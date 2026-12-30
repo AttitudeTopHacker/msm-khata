@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -5,6 +6,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../config/api_config.dart';
 
+import 'connectivity_service.dart';
 import 'desktop_auth_service.dart';
 import 'google_drive_service.dart';
 import 'sync_service.dart';
@@ -28,7 +30,13 @@ class AuthService {
   static String? cachedDisplayName;
   static String? cachedAvatarUrl;
 
+  /// Emits true when the server explicitly rejects/revokes the refresh token
+  /// (never triggered by offline/network errors).
+  static final ValueNotifier<bool> sessionExpiredNotifier = ValueNotifier<bool>(false);
+
   static bool _initialized = false;
+  static StreamSubscription<AuthState>? _authStateSub;
+  static Future<bool>? _refreshInFlight;
 
   /// Initialize and restore persistent authentication state
   static Future<void> initialize() async {
@@ -55,11 +63,13 @@ class AuthService {
         await _saveLoginState(prefs);
       }
 
-      // Listen to Supabase auth events
-      _client.auth.onAuthStateChange.listen((data) async {
+      // Listen to Supabase auth events (single subscription)
+      await _authStateSub?.cancel();
+      _authStateSub = _client.auth.onAuthStateChange.listen((data) async {
         final s = data.session;
         if (data.event == AuthChangeEvent.signedOut) {
           isPersistentLoggedIn = false;
+          sessionExpiredNotifier.value = false;
           cachedUserId = null;
           cachedUserEmail = null;
           cachedDisplayName = null;
@@ -74,7 +84,7 @@ class AuthService {
             await clearGoogleAccessToken();
           } catch (_) {}
 
-          // Master Purge on signedOut event
+          // Master Purge on signedOut event (local device cache only; cloud intact)
           try {
             await SyncService.clearCache();
             await GroceryService.clearAllData();
@@ -83,6 +93,7 @@ class AuthService {
           } catch (_) {}
         } else if (s != null) {
           isPersistentLoggedIn = true;
+          sessionExpiredNotifier.value = false;
           cachedUserId = s.user.id;
           cachedUserEmail = s.user.email;
           final meta = s.user.userMetadata ?? {};
@@ -94,12 +105,15 @@ class AuthService {
           final p = await SharedPreferences.getInstance();
           await _saveLoginState(p);
 
-          // User session detected: initialize and load fresh cloud data
-          AccountService.syncAccounts();
-          SyncService.syncAll(forceFull: true);
-          GroceryService.fetchStores();
-          RoutineService.fetchEntries();
-          RoutineService.fetchCategories();
+          // Trigger cloud hydration on explicit fresh sign-in while online;
+          // initialSession / tokenRefreshed are handled cleanly by startup sync without wiping other books.
+          if (data.event == AuthChangeEvent.signedIn && ConnectivityService().isOnline.value) {
+            AccountService.syncAccounts();
+            SyncService.syncAll(forceFull: false);
+            GroceryService.fetchStores();
+            RoutineService.fetchEntries();
+            RoutineService.fetchCategories();
+          }
         }
       });
 
@@ -120,19 +134,45 @@ class AuthService {
     } catch (_) {}
   }
 
-  /// Silently refresh the session without logging out or interrupting the user
-  static Future<void> ensureSessionRefreshed() async {
-    if (!isPersistentLoggedIn) return;
+  /// Silently refresh the session without logging out or interrupting the user.
+  /// Concurrent callers await the same in-flight refresh.
+  static Future<bool> ensureSessionRefreshed() {
+    if (!isPersistentLoggedIn) return Future.value(true);
+    if (_refreshInFlight != null) return _refreshInFlight!;
+    _refreshInFlight = _performSessionRefresh().whenComplete(() {
+      _refreshInFlight = null;
+    });
+    return _refreshInFlight!;
+  }
+
+  static Future<bool> _performSessionRefresh() async {
+    if (!ConnectivityService().isOnline.value) return false;
     try {
       final session = currentSession;
       if (session == null || session.isExpired) {
         debugPrint('Refreshing Supabase session in background...');
         await _client.auth.refreshSession();
+        sessionExpiredNotifier.value = false;
         debugPrint('Session refreshed successfully.');
+      } else {
+        sessionExpiredNotifier.value = false;
       }
+      return true;
+    } on AuthException catch (e) {
+      debugPrint('Session refresh AuthException: ${e.message}');
+      final msg = e.message.toLowerCase();
+      if (msg.contains('invalid_grant') ||
+          msg.contains('refresh_token_not_found') ||
+          msg.contains('invalid refresh token') ||
+          msg.contains('session_not_found')) {
+        sessionExpiredNotifier.value = true;
+      }
+      // Keep local offline access intact; do not clear cached data on refresh errors
+      return false;
     } catch (e) {
       debugPrint('Background session refresh notice: $e');
       // NEVER log out or set isPersistentLoggedIn = false on network failure!
+      return false;
     }
   }
 
@@ -463,6 +503,7 @@ class AuthService {
 
   /// Sign in with GitHub OAuth
   static Future<void> signInWithGitHub() async {
+    SecurityService.isExternalAuthInProgress = true;
     try {
       final redirect = await _getRedirectUrl();
       await _client.auth.signInWithOAuth(
@@ -472,6 +513,10 @@ class AuthService {
     } catch (e) {
       debugPrint('GitHub Sign-In Error: $e');
       rethrow;
+    } finally {
+      Future.delayed(const Duration(milliseconds: 1500), () {
+        SecurityService.isExternalAuthInProgress = false;
+      });
     }
   }
 
@@ -525,9 +570,60 @@ class AuthService {
     }
   }
 
+  /// Verifies real connectivity, refreshes session, flushes all offline queues,
+  /// and fetches fresh data across Ledger, Accounts, Grocery, and Daily Routine.
+  static Future<bool> syncAllModulesNow() async {
+    final online = await ConnectivityService.checkNow();
+    if (!online) return false;
+
+    await ensureSessionRefreshed();
+    await Future.wait([
+      SyncService.syncPending(),
+      AccountService.syncAccounts(),
+      GroceryService.syncPending(),
+      RoutineService.syncPending(),
+    ]);
+    await Future.wait([
+      SyncService.syncAll(),
+      GroceryService.fetchStores(),
+      RoutineService.fetchCategories(),
+      RoutineService.fetchEntries(),
+    ]);
+    return true;
+  }
+
+  /// Human-readable notice shown in Sign Out confirmation dialogs based on pending offline state.
+  static String getSignOutSummaryText() {
+    final pending = SyncService.pendingCountNotifier.value;
+    if (pending > 0 && !ConnectivityService().isOnline.value) {
+      return 'Warning: You have $pending unsynced offline entry(s) stored on this device. Connect to the internet before signing out so they upload to Supabase first, otherwise unsynced offline entries on this device will be lost.';
+    }
+    if (pending > 0) {
+      return 'You have $pending pending offline entry(s). They will be synchronised to your cloud database automatically before signing out.';
+    }
+    return 'Your ledger entries, contacts, and balances will remain safe and synchronised in your isolated cloud database.';
+  }
+
   /// Sign out & Master Data Purge (Guarantee 100% clean multi-user isolation)
   static Future<void> signOut() async {
+    // 0. If currently online, attempt a quick pending queue flush BEFORE wiping local device cache
+    // so offline changes are preserved in Supabase cloud.
+    if (ConnectivityService().isOnline.value) {
+      try {
+        await ensureSessionRefreshed().timeout(const Duration(seconds: 3));
+        await Future.wait([
+          SyncService.syncPending(),
+          GroceryService.syncPending(),
+          RoutineService.syncPending(),
+          AccountService.syncAccounts(),
+        ]).timeout(const Duration(seconds: 5));
+      } catch (e) {
+        debugPrint('Pre-signout pending flush notice: $e');
+      }
+    }
+
     isPersistentLoggedIn = false;
+    sessionExpiredNotifier.value = false;
     cachedUserId = null;
     cachedUserEmail = null;
     cachedDisplayName = null;

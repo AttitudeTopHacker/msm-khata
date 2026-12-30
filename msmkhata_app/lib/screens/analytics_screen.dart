@@ -1,7 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../models/stats.dart';
-import '../services/api_service.dart';
+import '../services/account_service.dart';
+import '../services/connectivity_service.dart';
 import '../services/sync_service.dart';
 import '../widgets/charts/category_pie_chart.dart';
 import '../widgets/charts/monthly_trend_chart.dart';
@@ -26,45 +27,71 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
   void initState() {
     super.initState();
     SyncService.dataVersion.addListener(_onDataVersionChanged);
+    AccountService.activeAccountNotifier.addListener(_onAccountChanged);
     _loadStats();
   }
 
   @override
   void dispose() {
     SyncService.dataVersion.removeListener(_onDataVersionChanged);
+    AccountService.activeAccountNotifier.removeListener(_onAccountChanged);
     super.dispose();
   }
 
-  void _onDataVersionChanged() {
-    if (mounted && SyncService.cachedStats != null) {
+  void _onAccountChanged() {
+    if (mounted) {
+      final activeId = AccountService.activeAccountNotifier.value.id;
       setState(() {
-        _statsFuture = Future.value(SyncService.cachedStats!);
+        _statsFuture = Future.value(SyncService.recalculateStatsLocally(accountId: activeId));
+      });
+      _loadStats();
+    }
+  }
+
+  void _onDataVersionChanged() {
+    if (mounted) {
+      final activeId = AccountService.activeAccountNotifier.value.id;
+      final stats = (SyncService.cachedStats != null &&
+              SyncService.cachedStats!.activeAccountId == activeId)
+          ? SyncService.cachedStats!
+          : SyncService.recalculateStatsLocally(accountId: activeId);
+      setState(() {
+        _statsFuture = Future.value(stats);
       });
     }
   }
 
   Future<DashboardStats> _getStats() async {
-    if (SyncService.cachedTransactions.isEmpty) {
+    final activeId = AccountService.activeAccountNotifier.value.id;
+    if (!ConnectivityService().isOnline.value) {
+      return SyncService.recalculateStatsLocally(accountId: activeId);
+    }
+    if (SyncService.getFilteredCachedTransactions(accountId: activeId).isEmpty) {
       await SyncService.syncTransactions(limit: 5000);
     }
     if (SyncService.cachedPersons.isEmpty) {
       await SyncService.syncPersons();
     }
     final s = await SyncService.syncStats();
-    if (s != null) return s;
-    return await ApiService.getDashboardStats();
+    return s ?? SyncService.recalculateStatsLocally(accountId: activeId);
   }
 
   Future<void> _loadStats() async {
     if (_isSyncing) return;
     setState(() => _isSyncing = true);
+    final isOnline = await ConnectivityService.checkNow();
     final f = _getStats();
     setState(() {
       _statsFuture = f;
     });
+    if (!isOnline) {
+      if (mounted) setState(() => _isSyncing = false);
+      return;
+    }
     try {
+      await SyncService.syncPending();
       await Future.wait([
-        SyncService.syncTransactions(limit: 5000, replaceCache: true),
+        SyncService.syncTransactions(limit: 5000, replaceCache: false),
         SyncService.syncPersons(),
       ]);
       final fresh = await SyncService.syncStats();
